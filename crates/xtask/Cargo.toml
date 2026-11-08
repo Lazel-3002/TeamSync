@@ -1,0 +1,13 @@
+[package]
+name = "xtask"
+description = "Build tooling: compiles the WASM UI, assembles the frontend, runs and packages the app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+wasm-bindgen-cli-support.workspace = true
+anyhow = "1"
+serde_json.workspace = true
+tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }

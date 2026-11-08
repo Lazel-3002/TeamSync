@@ -16,12 +16,26 @@ The entries are original short terminology selections. They are not copied from
 third-party dictionaries. External sources are consulted only to verify common
 product terminology; their text and word lists are not bundled.
 
-## Review catalogues
+## Catalogues
 
-`catalogs/` contains one JSON catalogue per planned locale. Every catalogue has
-the same 180 structured UI keys and 257 legacy UI keys. Empty values are
-intentional review work, never runtime fallbacks. Run `npm run i18n:audit` to
-report missing entries; it exits unsuccessfully until every catalogue is full.
+`catalogs/` contains one JSON catalogue per supported locale (`meta.json`
+`supported`), each with a `structured` table (keys used by `t("…")` and the
+`data-i18n*` attributes) and a `legacy` table (Turkish text baked into dynamic
+markup → its translation). The English source tables are `base-strings.json`
+(structured keys), `legacy-en.json` (legacy terms) and `extra-strings.json`
+(shell/teams strings). All of them are compiled into the app (`crates/ui/src/i18n.rs`).
 
-Use `node tools/i18n/audit-locales.js --initialize` only to create an absent
-catalogue template. It does not translate text and does not mark a locale ready.
+```
+cargo xtask i18n-audit          # human-readable report
+cargo xtask i18n-audit --json   # full report incl. missing keys
+```
+
+The audit fails (exit code 2) while any catalogue misses a structured key or a
+legacy term, a supported locale has no catalogue, or the UI uses a key
+(`t("…")`, `tv("…")`, `data-i18n*="…"` in `crates/ui` and `web/*.html`) that
+does not exist in English.
+
+Adding a UI string: add the English text to `base-strings.json` (`en`, plus
+`tr`), add the key to every catalogue, then run the audit.
+`tools/i18n/seed_machine_draft.py` can fill empty catalogue entries with a
+machine draft for review; it is never used at runtime.

@@ -1,0 +1,143 @@
+/* TeamSync custom colour picker (crates/ui/src/color_picker.rs). */
+.tscp-panel {
+  position: fixed; z-index: 1000000; width: 272px; padding: 14px;
+  display: grid; gap: 12px;
+  border-radius: 18px;
+  border: 1px solid color-mix(in srgb, var(--txt-main, #f8fafc) 13%, transparent);
+  background: color-mix(in srgb, var(--bg-card, #1e293b) 94%, #000 6%);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  box-shadow: 0 26px 60px rgba(0, 0, 0, .46), 0 4px 14px rgba(0, 0, 0, .28),
+              inset 0 1px 0 color-mix(in srgb, var(--txt-main, #fff) 8%, transparent);
+  color: var(--txt-main, #f8fafc);
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  font-size: 12px; line-height: 1.4;
+  user-select: none; -webkit-user-select: none;
+  animation: tscp-in .16s cubic-bezier(.22, 1, .36, 1);
+  transform-origin: var(--tscp-origin, top left);
+}
+@keyframes tscp-in { from { opacity: 0; transform: translateY(-6px) scale(.97); } to { opacity: 1; transform: none; } }
+.tscp-panel.tscp-closing { animation: tscp-out .1s ease forwards; pointer-events: none; }
+@keyframes tscp-out { to { opacity: 0; transform: translateY(-4px) scale(.985); } }
+@media (prefers-reduced-motion: reduce) { .tscp-panel, .tscp-panel.tscp-closing { animation: none; } }
+
+/* --- doygunluk / parlaklık alanı --- */
+.tscp-sv {
+  position: relative; height: 148px; border-radius: 12px; cursor: crosshair;
+  background:
+    linear-gradient(to top, #000, rgba(0, 0, 0, 0)),
+    linear-gradient(to right, #fff, hsl(var(--tscp-hue, 0) 100% 50%));
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .14), inset 0 0 0 2px rgba(0, 0, 0, .12);
+  touch-action: none;
+}
+.tscp-sv:focus-visible { outline: 2px solid var(--acc-light, #818cf8); outline-offset: 3px; }
+.tscp-sv-dot {
+  position: absolute; width: 16px; height: 16px; border-radius: 50%;
+  border: 2px solid #fff; background: transparent;
+  transform: translate(-50%, -50%); pointer-events: none;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, .5), 0 1px 4px rgba(0, 0, 0, .45), inset 0 0 0 1px rgba(0, 0, 0, .28);
+}
+
+/* --- ton şeridi + önizleme + damlalık --- */
+.tscp-row { display: flex; align-items: center; gap: 10px; }
+.tscp-eye {
+  flex: none; width: 30px; height: 30px; display: grid; place-items: center;
+  border-radius: 9px; cursor: pointer; color: var(--txt-mut, #94a3b8);
+  border: 1px solid color-mix(in srgb, var(--txt-main, #fff) 14%, transparent);
+  background: color-mix(in srgb, var(--txt-main, #fff) 5%, transparent);
+  transition: color .15s ease, background .15s ease, border-color .15s ease, transform .12s ease;
+}
+.tscp-eye:hover { color: var(--txt-main, #fff); background: color-mix(in srgb, var(--acc, #6366f1) 22%, transparent); border-color: color-mix(in srgb, var(--acc-light, #818cf8) 60%, transparent); }
+.tscp-eye:active { transform: scale(.94); }
+.tscp-eye:focus-visible { outline: 2px solid var(--acc-light, #818cf8); outline-offset: 2px; }
+.tscp-eye svg { width: 15px; height: 15px; }
+.tscp-preview {
+  flex: none; width: 30px; height: 30px; border-radius: 50%;
+  background: var(--tscp-color, #000);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, .35), inset 0 0 0 1px rgba(255, 255, 255, .22), 0 3px 8px rgba(0, 0, 0, .3);
+}
+.tscp-hue {
+  position: relative; flex: 1; height: 12px; border-radius: 999px; cursor: pointer;
+  background: linear-gradient(to right, #f00 0%, #ff0 17%, #0f0 33%, #0ff 50%, #00f 67%, #f0f 83%, #f00 100%);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .22), inset 0 1px 2px rgba(0, 0, 0, .2);
+  touch-action: none;
+}
+.tscp-hue:focus-visible { outline: 2px solid var(--acc-light, #818cf8); outline-offset: 4px; }
+.tscp-hue-dot {
+  position: absolute; top: 50%; width: 18px; height: 18px; border-radius: 50%;
+  background: hsl(var(--tscp-hue, 0) 100% 50%); border: 2px solid #fff;
+  transform: translate(-50%, -50%); pointer-events: none;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, .4), 0 2px 6px rgba(0, 0, 0, .4);
+}
+
+/* --- hex / rgb kutuları --- */
+.tscp-fields { display: grid; grid-template-columns: 1.7fr repeat(3, 1fr); gap: 6px; }
+.tscp-field { display: grid; gap: 4px; min-width: 0; }
+.tscp-field input {
+  width: 100%; box-sizing: border-box; padding: 7px 6px; text-align: center;
+  border-radius: 8px; border: 1px solid color-mix(in srgb, var(--txt-main, #fff) 14%, transparent);
+  background: color-mix(in srgb, var(--txt-main, #fff) 5%, transparent);
+  color: var(--txt-main, #f8fafc);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px; letter-spacing: .04em; text-transform: uppercase;
+  transition: border-color .15s ease, box-shadow .15s ease, background .15s ease;
+}
+.tscp-field input:hover { border-color: color-mix(in srgb, var(--txt-main, #fff) 26%, transparent); }
+.tscp-field input:focus {
+  outline: none; background: color-mix(in srgb, var(--txt-main, #fff) 8%, transparent);
+  border-color: var(--acc-light, #818cf8);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--acc, #6366f1) 26%, transparent);
+}
+.tscp-field span {
+  text-align: center; font-size: 9px; font-weight: 800; letter-spacing: .09em;
+  text-transform: uppercase; color: var(--txt-mut, #94a3b8);
+}
+
+/* --- hazır renkler / son kullanılanlar --- */
+.tscp-sep { display: flex; align-items: center; gap: 8px; margin-top: -2px; }
+.tscp-sep::after { content: ''; flex: 1; height: 1px; background: color-mix(in srgb, var(--txt-main, #fff) 12%, transparent); }
+.tscp-sep b { font-size: 9px; font-weight: 800; letter-spacing: .09em; text-transform: uppercase; color: var(--txt-mut, #94a3b8); }
+.tscp-swatches { display: grid; grid-template-columns: repeat(10, 1fr); gap: 5px; }
+.tscp-swatch {
+  position: relative; width: 100%; aspect-ratio: 1; padding: 0; border-radius: 6px; cursor: pointer;
+  border: 1px solid rgba(0, 0, 0, .3);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .16);
+  transition: transform .13s cubic-bezier(.22, 1, .36, 1), box-shadow .13s ease;
+}
+.tscp-swatch:hover { transform: translateY(-2px) scale(1.08); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .3), 0 4px 10px rgba(0, 0, 0, .34); }
+.tscp-swatch:active { transform: scale(.96); }
+.tscp-swatch:focus-visible { outline: 2px solid var(--acc-light, #818cf8); outline-offset: 2px; }
+.tscp-swatch.tscp-active { box-shadow: 0 0 0 2px var(--bg-card, #1e293b), 0 0 0 4px var(--acc-light, #818cf8); }
+
+/* Açık temalarda yarı saydam beyaz kaplamalar kontrastsız kalıyor. */
+:root:is([data-theme="white"], [data-theme="violet"]) .tscp-panel {
+  background: rgba(255, 255, 255, .97); color: #172033;
+  border-color: rgba(31, 41, 55, .14);
+  box-shadow: 0 26px 60px rgba(31, 41, 55, .22), 0 4px 14px rgba(31, 41, 55, .12);
+}
+:root:is([data-theme="white"], [data-theme="violet"]) .tscp-field input,
+:root:is([data-theme="white"], [data-theme="violet"]) .tscp-eye { background: #fff; border-color: #d9dfeb; color: #172033; }
+:root:is([data-theme="white"], [data-theme="violet"]) .tscp-field span,
+:root:is([data-theme="white"], [data-theme="violet"]) .tscp-sep b { color: #667085; }
+:root:is([data-theme="white"], [data-theme="violet"]) .tscp-sep::after { background: rgba(31, 41, 55, .12); }
+:root:is([data-theme="white"], [data-theme="violet"]) .tscp-swatch { border-color: rgba(31, 41, 55, .28); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .35); }
+:root:is([data-theme="white"], [data-theme="violet"]) .tscp-swatch.tscp-active { box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--acc, #6366f1); }
+
+/* Panelde display:grid/flex var; [hidden] tek başına gizlemeye yetmiyor. */
+.tscp-panel[hidden], .tscp-panel [hidden] { display: none !important; }
+
+/* --- tetikleyici kutucuklar --- *
+ * Yerel swatch'ın kendi kenarlığı ve iç boşluğu rengi küçültüp donuk
+ * gösteriyordu; kutuyu baştan sona renk yapıp kenarlığı biz veriyoruz. */
+input[type="color"] {
+  -webkit-appearance: none; appearance: none;
+  cursor: pointer; transition: box-shadow .16s ease, transform .12s ease;
+}
+input[type="color"]::-webkit-color-swatch-wrapper { padding: 0; border-radius: inherit; }
+input[type="color"]::-webkit-color-swatch { border: none; border-radius: inherit; }
+input[type="color"]:focus-visible { outline: 2px solid var(--acc-light, #818cf8); outline-offset: 2px; }
+input[type="color"].tscp-open {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--bg-card, #1e293b) 90%, transparent),
+              0 0 0 4px color-mix(in srgb, var(--acc-light, #818cf8) 90%, transparent);
+}
+.wb-custom-color input[type="color"]:hover, .settings-theme-custom-swatch-wrap input[type="color"]:hover { transform: scale(1.03); }

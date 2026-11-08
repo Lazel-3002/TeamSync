@@ -1,0 +1,61 @@
+[package]
+name = "teamsync-ui"
+description = "TeamSync user interface, compiled to WebAssembly and hosted by the native shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+teamsync-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+hex.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+serde-wasm-bindgen = "0.6"
+indexmap = { version = "2", features = ["serde"] }
+
+[dependencies.web-sys]
+workspace = true
+features = [
+    "AbortController", "AbortSignal", "AddEventListenerOptions", "AnalyserNode", "AudioBuffer",
+    "AudioBufferSourceNode", "AudioContext", "AudioContextOptions", "AudioContextState",
+    "AudioDestinationNode", "AudioNode", "AudioParam", "AudioWorklet", "AudioWorkletNode",
+    "AudioWorkletNodeOptions", "BaseAudioContext", "BinaryType", "BiquadFilterNode", "BiquadFilterType",
+    "Blob", "BlobEvent", "BlobPropertyBag", "CanvasGradient", "CanvasRenderingContext2d", "ChannelCountMode", "MessagePort", "TreeWalker", "NodeFilter", "FocusOptions", "HtmlHeadElement", "IdbFactory", "IdbDatabase", "IdbOpenDbRequest", "IdbRequest", "IdbTransaction", "IdbTransactionMode", "IdbObjectStore", "IdbObjectStoreParameters", "IdbIndex", "IdbIndexParameters", "IdbVersionChangeEvent", "DomStringList", "FilePropertyBag", "UiEvent", "IdbKeyRange", "IdbCursor", "IdbCursorWithValue", "IdbCursorDirection", "HtmlOptionsCollection",
+    "ChannelMergerNode", "ChannelSplitterNode", "Clipboard", "ClipboardEvent", "CloseEvent",
+    "Crypto", "CryptoKey", "CssStyleDeclaration", "CustomEvent", "CustomEventInit", "DataTransfer",
+    "DataTransferItem", "DataTransferItemList", "DisplayMediaStreamConstraints", "Document",
+    "DomRect", "DomRectReadOnly", "DomStringMap", "DomTokenList", "DragEvent", "DynamicsCompressorNode",
+    "Element", "ErrorEvent", "Event", "EventInit", "EventTarget", "File", "FileList", "FileReader",
+    "FocusEvent", "GainNode", "Headers", "History", "HtmlAnchorElement", "HtmlAudioElement",
+    "HtmlButtonElement", "HtmlCanvasElement", "HtmlCollection", "HtmlDivElement", "HtmlElement",
+    "HtmlIFrameElement", "HtmlImageElement", "HtmlInputElement", "HtmlLabelElement",
+    "HtmlMediaElement", "HtmlOptionElement", "HtmlScriptElement", "HtmlSelectElement",
+    "HtmlSpanElement", "HtmlStyleElement", "HtmlTextAreaElement", "HtmlVideoElement", "ImageData",
+    "InputEvent", "KeyboardEvent", "Location", "MediaDeviceInfo", "MediaDeviceKind", "MediaDevices",
+    "MediaRecorder", "MediaRecorderOptions", "MediaStream", "MediaStreamAudioDestinationNode",
+    "MediaStreamAudioSourceNode", "MediaStreamConstraints", "MediaStreamTrack",
+    "MediaStreamTrackState", "MediaTrackConstraints", "MediaTrackSettings", "MessageEvent",
+    "MouseEvent", "MutationObserver", "MutationObserverInit", "MutationRecord", "Navigator", "Node",
+    "NodeList", "OscillatorNode", "OscillatorType", "Performance", "PointerEvent", "ProgressEvent",
+    "Range", "Request", "RequestInit", "RequestMode", "ResizeObserver", "ResizeObserverEntry",
+    "Response", "RtcConfiguration", "RtcDataChannel", "RtcDataChannelEvent", "RtcDataChannelInit",
+    "RtcDataChannelState", "RtcDataChannelType", "RtcIceCandidate", "RtcIceCandidateInit",
+    "RtcIceConnectionState", "RtcIceGatheringState", "RtcIceServer", "RtcPeerConnection",
+    "RtcPeerConnectionIceEvent", "RtcRtpReceiver", "RtcRtpSender", "RtcRtpTransceiver",
+    "RtcRtpTransceiverDirection", "RtcRtpTransceiverInit", "RtcSdpType", "RtcSessionDescription",
+    "RtcSessionDescriptionInit", "RtcSignalingState", "RtcStatsReport", "RtcTrackEvent", "Screen",
+    "ScrollBehavior", "ScrollIntoViewOptions", "ScrollLogicalPosition", "ScrollToOptions",
+    "Selection", "Storage", "SubtleCrypto", "TextDecoder", "TextEncoder", "TextMetrics", "Touch",
+    "TouchEvent", "TouchList", "Url", "UrlSearchParams", "WebSocket", "WheelEvent", "Window",
+    "Worker", "console",
+]

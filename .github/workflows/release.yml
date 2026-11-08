@@ -1,13 +1,22 @@
-# Otomatik sürüm yayınlama:
-# main'e push gelince package.json'daki version okunur; o versiyonun GitHub
-# release'i YOKSA installer derlenir ve release olarak yayınlanır. Kurulu
-# uygulamalar (electron-updater) bir sonraki açılışta güncellemeyi alır.
+# Automatic releases.
+# On a push to main the version in Cargo.toml ([workspace.package] version) is
+# read; if that version has no GitHub release yet, the NSIS installer is built
+# and published. Installed apps pick it up on their next update check.
 #
-# Yani güncelleme çıkarmak için tek gereken:
-#   1) package.json'da "version"ı yükselt (örn. 1.0.0 -> 1.0.1)
+# To ship an update:
+#   1) bump `version` in the root Cargo.toml (e.g. 2.0.0 -> 2.0.1)
 #   2) git push
-# Version yükseltilmeden yapılan push'lar hiçbir şey yayınlamaz (güvenli).
-# Etiket (vX.Y.Z) elle atılmaz, aşağıda otomatik oluşturulur.
+# Pushes without a version bump publish nothing. The vX.Y.Z tag is created
+# below, never by hand.
+#
+# Assets:
+#   TeamSync-Setup-X.Y.Z.exe         the installer (the Rust updater picks the
+#                                    "*setup*.exe" asset of the latest release)
+#   TeamSync-Setup-X.Y.Z.exe.sha256  checked by the Rust updater after download
+#   latest.yml                       for Electron 1.x clients: their
+#                                    electron-updater reads it and installs this
+#                                    build (crates/app/windows/hooks.nsh removes
+#                                    the old Electron install)
 name: Release
 
 on:
@@ -26,86 +35,101 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Bu versiyon zaten yayınlanmış mı?
+      - name: Is this version already released?
         id: check
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          VERSION=$(node -p "require('./package.json').version")
+          VERSION=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' Cargo.toml)
+          [ -n "$VERSION" ] || { echo "no version in Cargo.toml"; exit 1; }
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "v$VERSION zaten var, yayın atlanıyor."
+            echo "v$VERSION already exists, skipping."
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "v$VERSION yeni, derlenip yayınlanacak."
+            echo "v$VERSION is new, building."
           fi
 
-      # Etiket, derlemeden ÖNCE var olmalı. package.json'da releaseType "release"
-      # olduğu için electron-builder taslak değil, doğrudan yayınlanmış bir
-      # release oluşturmaya çalışır; GitHub ise var olmayan bir etikete
-      # yayınlanmış release açmayı reddeder:
-      #   422 — "Published releases must have a valid tag"
-      # v1.0.6'da tam olarak bu oldu: istek reddedildi ama blockmap yüklenmiş
-      # olduğu için ortada .exe'si ve latest.yml'si olmayan, yarım ve yayında
-      # bir release kaldı. Etiketi önden atınca electron-builder var olan bir
-      # etikete yayınlar ve bu hata oluşamaz.
-      - name: Sürüm etiketini oluştur
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.check.outputs.exists == 'false'
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.check.outputs.exists == 'false'
+
+      - name: Install the Tauri CLI
+        if: steps.check.outputs.exists == 'false'
+        shell: bash
+        run: cargo tauri --version 2>/dev/null || cargo install tauri-cli --version "^2" --locked
+
+      # The tag must exist before the release: GitHub refuses a published
+      # release on a missing tag (422 "Published releases must have a valid
+      # tag"), which once left a half-published release behind.
+      - name: Create the version tag
         if: steps.check.outputs.exists == 'false'
         shell: bash
         run: |
           VERSION="${{ steps.check.outputs.version }}"
           if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" > /dev/null 2>&1; then
-            echo "v$VERSION etiketi zaten var, oluşturma atlanıyor."
+            echo "tag v$VERSION already exists."
           else
             git tag "v$VERSION"
             git push origin "v$VERSION"
-            echo "v$VERSION etiketi oluşturuldu ve push'landı."
           fi
 
-      - name: Bağımlılıkları kur
+      - name: Build
         if: steps.check.outputs.exists == 'false'
-        run: npm ci
+        run: cargo xtask dist
 
-      # electron-builder'a yayınlatmıyoruz: .exe ve .blockmap'i paralel yüklerken
-      # ikisi de "release yok" görüp aynı etikete AYRI AYRI release açıyordu
-      # (v1.0.6, 1.0.8, 1.0.9, 1.0.10). GitHub etiket sayfasında ve indirme
-      # bağlantılarında yalnızca .blockmap'li kopyayı gösterdiği için kullanıcılar
-      # exe'yi göremiyor, latest.yml de 404 verdiği için güncelleme gelmiyordu.
-      # Bu yüzden yalnızca derliyoruz; yükleme aşağıda tek bir komutla yapılıyor.
-      - name: Derle
+      - name: Collect assets
         if: steps.check.outputs.exists == 'false'
-        run: npx electron-builder --win nsis --x64 --publish never
+        shell: bash
+        run: |
+          VERSION="${{ steps.check.outputs.version }}"
+          SRC=$(ls target/release/bundle/nsis/*-setup.exe | head -n 1)
+          [ -f "$SRC" ] || { echo "installer not found"; exit 1; }
+          mkdir -p release
+          NAME="TeamSync-Setup-$VERSION.exe"
+          cp "$SRC" "release/$NAME"
+          sha256sum "release/$NAME" | cut -d' ' -f1 > "release/$NAME.sha256"
+          SHA512=$(openssl dgst -sha512 -binary "release/$NAME" | base64 -w0)
+          SIZE=$(stat -c %s "release/$NAME")
+          {
+            echo "version: $VERSION"
+            echo "files:"
+            echo "  - url: $NAME"
+            echo "    sha512: $SHA512"
+            echo "    size: $SIZE"
+            echo "path: $NAME"
+            echo "sha512: $SHA512"
+            echo "releaseDate: '$(date -u +%Y-%m-%dT%H:%M:%S.000Z)'"
+          } > release/latest.yml
+          cat release/latest.yml
 
-      - name: Tek release olarak yayınla
+      # One `gh release create` with every asset: parallel uploads used to
+      # open several releases on the same tag.
+      - name: Publish one release
         if: steps.check.outputs.exists == 'false'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION="${{ steps.check.outputs.version }}"
-          FILES=("dist/TeamSync-Setup-$VERSION.exe" "dist/TeamSync-Setup-$VERSION.exe.blockmap" "dist/latest.yml")
-          for f in "${FILES[@]}"; do
-            [ -f "$f" ] || { echo "Eksik dosya: $f"; exit 1; }
-          done
-          gh release create "v$VERSION" "${FILES[@]}" \
+          NAME="TeamSync-Setup-$VERSION.exe"
+          gh release create "v$VERSION" "release/$NAME" "release/$NAME.sha256" release/latest.yml \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "$VERSION" --notes ""
 
-      # Workflow'un yeşil olması indirmenin çalıştığını göstermiyordu; burada
-      # gerçekten indirilebildiğini doğrula.
-      - name: İndirme bağlantılarını doğrula
+      # A green workflow did not prove the download worked; check it.
+      - name: Verify the download links
         if: steps.check.outputs.exists == 'false'
         shell: bash
         run: |
           VERSION="${{ steps.check.outputs.version }}"
           BASE="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION"
-          for f in "TeamSync-Setup-$VERSION.exe" "latest.yml"; do
+          for f in "TeamSync-Setup-$VERSION.exe" "TeamSync-Setup-$VERSION.exe.sha256" "latest.yml"; do
             for i in 1 2 3 4 5 6; do
               CODE=$(curl -s -o /dev/null -I -L -w '%{http_code}' "$BASE/$f")
               [ "$CODE" = "200" ] && break

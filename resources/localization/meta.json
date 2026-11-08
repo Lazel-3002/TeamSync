@@ -1,0 +1,233 @@
+{
+ "supported": [
+  "tr",
+  "en",
+  "de",
+  "es",
+  "fr",
+  "pt-BR",
+  "ru",
+  "ar",
+  "kk",
+  "tk",
+  "mn",
+  "zh-CN",
+  "ja"
+ ],
+ "developed": [
+  "tr",
+  "en"
+ ],
+ "languages": {
+  "tr": {
+   "flag": "🇹🇷",
+   "name": "Türkçe",
+   "native": "Turkish",
+   "locale": "tr-TR"
+  },
+  "en": {
+   "flag": "🇬🇧",
+   "name": "English",
+   "native": "İngilizce",
+   "locale": "en-GB"
+  },
+  "de": {
+   "flag": "🇩🇪",
+   "name": "Deutsch",
+   "native": "German",
+   "locale": "de-DE"
+  },
+  "es": {
+   "flag": "🇪🇸",
+   "name": "Español",
+   "native": "Spanish",
+   "locale": "es-ES"
+  },
+  "fr": {
+   "flag": "🇫🇷",
+   "name": "Français",
+   "native": "French",
+   "locale": "fr-FR"
+  },
+  "pt-BR": {
+   "flag": "🇧🇷",
+   "name": "Português (Brasil)",
+   "native": "Brazilian Portuguese",
+   "locale": "pt-BR"
+  },
+  "ru": {
+   "flag": "🇷🇺",
+   "name": "Русский",
+   "native": "Russian",
+   "locale": "ru-RU"
+  },
+  "ar": {
+   "flag": "🇸🇦",
+   "name": "العربية",
+   "native": "Arabic",
+   "locale": "ar"
+  },
+  "kk": {
+   "flag": "🇰🇿",
+   "name": "Қазақша",
+   "native": "Kazakh",
+   "locale": "kk-KZ"
+  },
+  "tk": {
+   "flag": "🇹🇲",
+   "name": "Türkmençe",
+   "native": "Turkmen",
+   "locale": "tk-TM"
+  },
+  "mn": {
+   "flag": "🇲🇳",
+   "name": "Монгол",
+   "native": "Mongolian",
+   "locale": "mn-MN"
+  },
+  "zh-CN": {
+   "flag": "🇨🇳",
+   "name": "简体中文",
+   "native": "Simplified Chinese",
+   "locale": "zh-CN"
+  },
+  "ja": {
+   "flag": "🇯🇵",
+   "name": "日本語",
+   "native": "Japanese",
+   "locale": "ja-JP"
+  }
+ },
+ "activityCovers": {
+  "tr": {
+   "poll": "OYLA!",
+   "wheel": "ÇEVİR!",
+   "watchParty": "İZLEME PARTİSİ",
+   "vampireTitle": "VAMPİR KÖYLÜ",
+   "vampireNight": "GECE BAŞLAR",
+   "nameCityVote": "OYLA",
+   "nameCityCity": "ANKARA",
+   "nameCityWord": "KELİME"
+  },
+  "en": {
+   "poll": "VOTE!",
+   "wheel": "SPIN!",
+   "watchParty": "WATCH PARTY",
+   "vampireTitle": "VAMPIRE VILLAGER",
+   "vampireNight": "NIGHT BEGINS",
+   "nameCityVote": "VOTE",
+   "nameCityCity": "WASHINGTON, D.C.",
+   "nameCityWord": "WORD"
+  },
+  "de": {
+   "poll": "VOTE!",
+   "wheel": "DREH!",
+   "watchParty": "WATCH-PARTY",
+   "vampireTitle": "VAMPIRDORF",
+   "vampireNight": "DIE NACHT BEGINNT",
+   "nameCityVote": "ABSTIMMEN",
+   "nameCityCity": "BERLIN",
+   "nameCityWord": "WORT"
+  },
+  "es": {
+   "poll": "VOTA!",
+   "wheel": "GIRA!",
+   "watchParty": "FIESTA DE CINE",
+   "vampireTitle": "VAMPIRO ALDEANO",
+   "vampireNight": "EMPIEZA LA NOCHE",
+   "nameCityVote": "VOTAR",
+   "nameCityCity": "MADRID",
+   "nameCityWord": "PALABRA"
+  },
+  "fr": {
+   "poll": "VOTE!",
+   "wheel": "TOURNE!",
+   "watchParty": "SOIRÉE FILM",
+   "vampireTitle": "VILLAGE VAMPIRE",
+   "vampireNight": "LA NUIT COMMENCE",
+   "nameCityVote": "VOTE",
+   "nameCityCity": "PARIS",
+   "nameCityWord": "MOT"
+  },
+  "pt-BR": {
+   "poll": "VOTE!",
+   "wheel": "GIRE!",
+   "watchParty": "SESSÃO EM GRUPO",
+   "vampireTitle": "VILA DOS VAMPIROS",
+   "vampireNight": "A NOITE COMEÇA",
+   "nameCityVote": "VOTE",
+   "nameCityCity": "BRASÍLIA",
+   "nameCityWord": "PALAVRA"
+  },
+  "ru": {
+   "poll": "ГОЛОСУЙ!",
+   "wheel": "КРУТИ!",
+   "watchParty": "КИНОВЕЧЕР",
+   "vampireTitle": "ВАМПИРЫ И ЖИТЕЛИ",
+   "vampireNight": "НОЧЬ НАЧИНАЕТСЯ",
+   "nameCityVote": "ГОЛОСУЙ",
+   "nameCityCity": "МОСКВА",
+   "nameCityWord": "СЛОВО"
+  },
+  "ar": {
+   "poll": "صَوِّت!",
+   "wheel": "لُفّ!",
+   "watchParty": "حفلة مشاهدة",
+   "vampireTitle": "قرية مصاصي الدماء",
+   "vampireNight": "يبدأ الليل",
+   "nameCityVote": "صَوِّت",
+   "nameCityCity": "القاهرة",
+   "nameCityWord": "كلمة"
+  },
+  "kk": {
+   "poll": "ДАУЫС!",
+   "wheel": "АЙНАЛ!",
+   "watchParty": "БІРГЕ КӨРУ",
+   "vampireTitle": "ВАМПИР АУЫЛЫ",
+   "vampireNight": "ТҮН БАСТАЛДЫ",
+   "nameCityVote": "ДӘУІС",
+   "nameCityCity": "АСТАНА",
+   "nameCityWord": "СӨЗ"
+  },
+  "tk": {
+   "poll": "SES BER!",
+   "wheel": "ÖWÜR!",
+   "watchParty": "BILELIKDE GÖRÜŞ",
+   "vampireTitle": "WAMPIR OBASY",
+   "vampireNight": "GIJE BAŞLANÝAR",
+   "nameCityVote": "SES BER",
+   "nameCityCity": "AŞGABAT",
+   "nameCityWord": "SÖZ"
+  },
+  "mn": {
+   "poll": "САНАЛ!",
+   "wheel": "ЭРГҮҮЛ!",
+   "watchParty": "ХАМТДАА ҮЗЭХ",
+   "vampireTitle": "ЦУС СОРОГЧИЙН ТОСГОН",
+   "vampireNight": "ШӨНӨ ЭХЭЛЛЭЭ",
+   "nameCityVote": "САНАЛ",
+   "nameCityCity": "УЛААНБААТАР",
+   "nameCityWord": "ҮГ"
+  },
+  "zh-CN": {
+   "poll": "投票!",
+   "wheel": "旋转!",
+   "watchParty": "一起看",
+   "vampireTitle": "吸血鬼村庄",
+   "vampireNight": "夜幕降临",
+   "nameCityVote": "投票",
+   "nameCityCity": "北京",
+   "nameCityWord": "单词"
+  },
+  "ja": {
+   "poll": "投票!",
+   "wheel": "回して!",
+   "watchParty": "ウォッチパーティー",
+   "vampireTitle": "吸血鬼の村",
+   "vampireNight": "夜が始まる",
+   "nameCityVote": "投票",
+   "nameCityCity": "東京",
+   "nameCityWord": "言葉"
+  }
+ }
+}

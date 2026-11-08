@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"The app's own pages (main window and the tray, notification and cursor helper windows) may use the event bus. Remote pages (the shared browser) never get IPC: they are not covered by a local capability.","local":true,"windows":["main","tray-menu","notification","cursor-overlay"],"permissions":["core:default"]}}
