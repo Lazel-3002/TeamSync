@@ -955,7 +955,12 @@
         c.publish(`teamsync/user/${data.fromId}/events`, JSON.stringify(gone), { qos: 1 });
       }
     } else if (data.type === 'srv_key') {
-      if (!rt.st.everHosts.includes(data.fromId) || !Number.isInteger(data.epoch)) return;
+      // Anahtarı yalnızca ŞU ANKİ ev sahipleri dağıtabilir. everHosts (geçmiş
+      // olayların imzası için tutulur) burada kullanılınca atılmış/yetkisi alınmış
+      // eski bir ev sahibi daha yüksek dönemli bir anahtar yollayıp sonraki tüm
+      // sunucu trafiğini okuyabiliyordu. Güncel olmayan durumdaki üye anahtarı
+      // sonradan srv_kreq ile mevcut bir ev sahibinden alır.
+      if (!rt.st.hosts.includes(data.fromId) || !rt.st.members[data.fromId] || !Number.isInteger(data.epoch)) return;
       const sameEpochBetter = data.epoch === rt.rec.epoch && rt.rec.keyFrom && data.fromId < rt.rec.keyFrom;
       if (data.epoch < rt.rec.epoch || (data.epoch === rt.rec.epoch && !sameEpochBetter)) return;
       if (!(await verifyAny(rt.st.keys[data.fromId], unsigned, sig))) return;
@@ -1201,9 +1206,42 @@
     };
   }
 
+  // Biri atılınca/yasaklanınca sunucu anahtarı (dönem) yenilenir ve ses
+  // kanalının oda ID'si değişir. Eskiden kanaldakiler eski odada kalıyor, sonradan
+  // tıklayan yeni odada yalnız kalıyordu. Artık kanaldaki herkes yeni odaya
+  // geçer; atılan kişi yeni anahtarı bilmediği için dışarıda kalır.
+  async function hopVoice(rt) {
+    const mv = rt.myVoice;
+    if (!mv || mv.hopping || !window.TSRoom) return;
+    mv.hopping = true;
+    window.state.roomHopping = true;
+    try {
+      const { id, pw } = await voiceRoom(rt, mv.ch);
+      if (id === mv.room) return;
+      const channel = rt.st && rt.st.channels[mv.ch];
+      mv.room = null;
+      window.disconnectApp();
+      await sleep(400);
+      if (rt.myVoice !== mv) return;
+      mv.room = id;
+      window.state.isJoining = false;
+      const ptt = localStorage.getItem('teamsync_ptt_enabled') === '1';
+      const ok = await window.TSRoom.start(id, pw, true, ptt, `${rt.st.name} · ${channel ? channel.name : ''}`, false);
+      if (!ok && rt.myVoice === mv) { rt.myVoice = null; emit('ts:server-voice', { sid: rt.rec.gid }); }
+    } finally {
+      mv.hopping = false;
+      setTimeout(() => { window.state.roomHopping = false; }, 0);
+    }
+  }
+
   async function voiceLoop() {
     for (const rt of servers.values()) {
       if (!rt.myVoice) continue;
+      if (rt.myVoice.hopping) continue;
+      if (window.state.room && window.state.room === rt.myVoice.room) {
+        const want = await voiceRoom(rt, rt.myVoice.ch).catch(() => null);
+        if (want && want.id !== rt.myVoice.room) { hopVoice(rt).catch(() => {}); continue; }
+      }
       if (window.state.room === rt.myVoice.room) {
         const vs = myVoiceState();
         const changed = rt.myVoice.lastState !== JSON.stringify(vs);
@@ -1252,7 +1290,7 @@
 
   function myVoiceChannel() {
     for (const rt of servers.values()) {
-      if (rt.myVoice && window.state.room === rt.myVoice.room) return { sid: rt.rec.gid, ch: rt.myVoice.ch };
+      if (rt.myVoice && rt.myVoice.room && window.state.room === rt.myVoice.room) return { sid: rt.rec.gid, ch: rt.myVoice.ch };
     }
     return null;
   }
@@ -1339,7 +1377,7 @@
   function removeLocal(rt, reason) {
     if (rt.removed) return;
     rt.removed = true;
-    if (rt.myVoice && window.state.room === rt.myVoice.room) leaveVoice();
+    if (rt.myVoice && (rt.myVoice.hopping || (rt.myVoice.room && window.state.room === rt.myVoice.room))) leaveVoice();
     unsubscribe(rt);
     byTopic.delete(rt.T);
     servers.delete(rt.rec.gid);

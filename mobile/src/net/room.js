@@ -50,6 +50,7 @@ export class RoomSession {
     this.sharedTurn = [];
     this.peers = new Map();
     this.founderId = null;
+    this.founderClaims = new Map();
     this.micOn = true;
     this.serverMuted = false;
     this.joinedAt = Date.now();
@@ -103,8 +104,9 @@ export class RoomSession {
     });
     this.sendStream = this.stream;
     if (!tryRn) return;
+    let ctx = null;
     try {
-      const ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+      ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
       if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
       const node = await rn.createNoiseFilter({ audioContext: ctx, onError: () => this.rnnoiseFailed() });
       const dest = ctx.createMediaStreamDestination();
@@ -116,6 +118,8 @@ export class RoomSession {
       this.noiseMode = 'rnnoise';
     } catch (e) {
       console.warn('RNNoise kurulamadı, telefonun kendi gürültü azaltması kullanılıyor:', e);
+      // Yarım kalan ses bağlamını kapat (tarayıcı açık AudioContext sayısını sınırlar).
+      if (ctx && ctx !== this.micCtx) ctx.close().catch(() => {});
       this.stream.getTracks().forEach(t => t.stop());
       this.stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false,
@@ -159,7 +163,19 @@ export class RoomSession {
     if (!data || typeof data !== 'object' || typeof data.type !== 'string' || !isValidId(data.id) || data.id === this.myId) return;
 
     if (data.type === 'hello') {
-      if (data.isRoomFounder && (!this.founderId || this.founderId === data.id || !this.peers.has(this.founderId))) this.founderId = data.id;
+      // Her eşin en son hello'daki kurucu iddiası. Devirden sonra eski kurucu
+      // odada kalır ama isRoomFounder:false yollar; o zaman yeni iddia sahibine
+      // geçilir (yalnızca "eski kurucu ayrıldıysa" kuralı devri kaçırıyordu).
+      this.founderClaims.set(data.id, !!data.isRoomFounder);
+      const cur = this.founderId;
+      const curGone = !cur || !this.peers.has(cur) || this.founderClaims.get(cur) === false;
+      if (data.isRoomFounder && (curGone || cur === data.id)) {
+        this.founderId = data.id;
+      } else if (cur === data.id && !data.isRoomFounder) {
+        let next = null;
+        this.founderClaims.forEach((claims, id) => { if (claims && id !== cur && this.peers.has(id)) next = id; });
+        this.founderId = next;
+      }
       const shared = turnEntriesFrom(data.turn);
       if (shared.length && JSON.stringify(shared) !== JSON.stringify(this.sharedTurn)) this.sharedTurn = shared;
       this.discover(data.id, data.name, data.plat);
@@ -272,6 +288,17 @@ export class RoomSession {
       // Yeni TURN bilgisi gelmiş olabilir.
       try { pc.setConfiguration({ iceServers: this.iceServers() }); } catch (e) {}
       await pc.setRemoteDescription(signal.sdp);
+      // Telefon yalnızca sesli: masaüstünün görüntü (ekran paylaşımı) ve ikinci
+      // ses (ekran sesi) bölümleri reddedilir. Yoksa bir PC ekran paylaşınca
+      // her telefona 1.5–4 Mbps görüntü + 128 kbps ses akıyor, mobil veride
+      // konuşma kesiliyordu. Mikrofonun bağlı olduğu ses bölümüne dokunulmaz.
+      pc.getTransceivers().forEach((tr) => {
+        const kind = tr.receiver && tr.receiver.track ? tr.receiver.track.kind : '';
+        const isMic = kind === 'audio' && tr.sender && tr.sender.track;
+        if (kind === 'video' || (kind === 'audio' && !isMic)) {
+          try { tr.direction = 'inactive'; } catch (e) {}
+        }
+      });
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       this.signal(peer.id, { type: 'answer', sdp: JSON.parse(JSON.stringify(pc.localDescription)) });
@@ -376,6 +403,7 @@ export class RoomSession {
     const p = this.peers.get(id);
     if (!p) return;
     this.peers.delete(id);
+    this.founderClaims.delete(id);
     if (p.announced && !this.left) this.onPeer('leave', p);
     clearInterval(p.watchdog);
     clearInterval(p.levelTimer);

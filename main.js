@@ -401,9 +401,24 @@ function renderCursorForOwner() {
   }
 }
 
+// Kontrol edenin bastığı ama bırakmadığı tuş/fare düğmeleri. Kontrol ev
+// sahibine geçince (yerel tıklama, Ctrl+X acil durdurma, bağlantı kopması)
+// kontrol edenin son "up" olayı düşürülür; bırakılmazsa işletim sisteminde
+// Shift ya da sol tık basılı kalır.
+const remoteHeldKeys = new Set();
+const remoteHeldButtons = new Set();
+function releaseRemoteHeldInput() {
+  if (!robot) { remoteHeldKeys.clear(); remoteHeldButtons.clear(); return; }
+  remoteHeldKeys.forEach(key => { try { robot.keyToggle(key, 'up'); } catch (e) {} });
+  remoteHeldButtons.forEach(btn => { try { robot.mouseToggle('up', btn); } catch (e) {} });
+  remoteHeldKeys.clear();
+  remoteHeldButtons.clear();
+}
+
 function handleLocalMouseDown() {
   if (!remoteControlActive || remoteControlOwner !== 'remote') return;
   if (Date.now() <= remoteInjectionUntil) return;
+  releaseRemoteHeldInput();
   remoteControlOwner = 'host';
   hostPassivePoint = normalizePrimaryPoint();
   renderCursorForOwner();
@@ -477,6 +492,7 @@ function stopLocalInputHook() {
 }
 
 function setRemoteControlEnabled(active) {
+  releaseRemoteHeldInput();
   remoteControlActive = Boolean(active);
   remoteControlOwner = 'host';
   remoteParticipantPoint = null;
@@ -1738,7 +1754,12 @@ const PTT_HOOK_KEYS = (() => {
     ArrowUp: K.ArrowUp, ArrowDown: K.ArrowDown, ArrowLeft: K.ArrowLeft, ArrowRight: K.ArrowRight,
     Minus: K.Minus, Equal: K.Equal, BracketLeft: K.BracketLeft, BracketRight: K.BracketRight,
     Backslash: K.Backslash, Semicolon: K.Semicolon, Quote: K.Quote, Comma: K.Comma, Period: K.Period,
-    Slash: K.Slash, Backquote: K.Backquote, CapsLock: K.CapsLock
+    Slash: K.Slash, Backquote: K.Backquote, CapsLock: K.CapsLock,
+    // Kancanın tanımadığı tuş globalShortcut yedeğine düşer; orada tuş
+    // bırakma olayı yoktur. Bas-Konuş'ta sık seçilen tuşlar da kancadan geçsin.
+    NumpadMultiply: K.NumpadMultiply, NumpadAdd: K.NumpadAdd, NumpadSubtract: K.NumpadSubtract,
+    NumpadDecimal: K.NumpadDecimal, NumpadDivide: K.NumpadDivide,
+    ScrollLock: K.ScrollLock, PrintScreen: K.PrintScreen, NumLock: K.NumLock, Escape: K.Escape
   };
   for (let c = 65; c <= 90; c++) { const l = String.fromCharCode(c); map['Key' + l] = K[l]; }
   for (let d = 0; d <= 9; d++) { map['Digit' + d] = K[d]; map['Numpad' + d] = K['Numpad' + d]; }
@@ -1910,6 +1931,7 @@ ipcMain.handle('set-control-owner', (event, requestedOwner) => {
     hostPassivePoint = normalizePrimaryPoint();
     remoteControlOwner = 'remote';
   } else {
+    releaseRemoteHeldInput();
     remoteControlOwner = 'host';
   }
   renderCursorForOwner();
@@ -1985,8 +2007,12 @@ ipcMain.on('remote-input', (event, data) => {
       if (data.type === 'mousedown') {
         remoteInjectionUntil = Date.now() + 180;
         robot.mouseToggle('down', mapButton(data.button));
+        remoteHeldButtons.add(mapButton(data.button));
       }
-      else if (data.type === 'mouseup') robot.mouseToggle('up', mapButton(data.button));
+      else if (data.type === 'mouseup') {
+        robot.mouseToggle('up', mapButton(data.button));
+        remoteHeldButtons.delete(mapButton(data.button));
+      }
       else if (data.type === 'click') {
         remoteInjectionUntil = Date.now() + 180;
         robot.mouseClick(mapButton(data.button));
@@ -1995,6 +2021,7 @@ ipcMain.on('remote-input', (event, data) => {
       const key = normalizeKey(data.key);
       if (key) {
         robot.keyToggle(key, data.type === 'keydown' ? 'down' : 'up');
+        if (data.type === 'keydown') remoteHeldKeys.add(key); else remoteHeldKeys.delete(key);
       }
     } else if (data.type === 'scroll') {
       robot.scrollMouse(data.deltaX || 0, data.deltaY || 0);
@@ -2017,9 +2044,17 @@ function normalizeKey(key) {
     'Escape': 'escape', ' ': 'space', 'Space': 'space',
     'ArrowUp': 'up', 'ArrowDown': 'down', 'ArrowLeft': 'left', 'ArrowRight': 'right',
     'Shift': 'shift', 'Control': 'control', 'Alt': 'alt', 'Meta': 'command',
-    'CapsLock': 'capslock'
+    'CapsLock': 'capslock', 'Delete': 'delete', 'Insert': 'insert',
+    'Home': 'home', 'End': 'end', 'PageUp': 'pageup', 'PageDown': 'pagedown',
+    'PrintScreen': 'printscreen'
   };
-  return map[key] || (key.length === 1 ? key.toLowerCase() : key);
+  if (map[key]) return map[key];
+  // robotjs yalnızca küçük harfli adları tanır: F1..F12 → f1..f12.
+  if (/^F([1-9]|1[0-2])$/.test(key)) return key.toLowerCase();
+  // Tek karakterli ASCII tuşlar; ş/ğ gibi robotjs'in tanımadığı karakterler
+  // ve bilinmeyen çok harfli adlar gönderilmez (her seferinde hata atıyordu).
+  if (key.length === 1 && key.charCodeAt(0) >= 32 && key.charCodeAt(0) < 127) return key.toLowerCase();
+  return null;
 }
 
 // Davet bağlantısını renderer'a teslim eder (pencere hazır değilse bekletir).

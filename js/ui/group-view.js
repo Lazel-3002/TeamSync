@@ -535,6 +535,18 @@
 
   // ---------- gelen arama kartı ----------
   let ringEl = null;
+  // Kartı ve KENDİ zilini kapat (başka bir zile dokunmaz).
+  function dismissRing() {
+    if (!ringEl) return;
+    const el = ringEl;
+    ringEl = null;
+    clearTimeout(el._ringTimer);
+    el.remove();
+    if (window.stopRingLoop && el._ringToken !== undefined) window.stopRingLoop(el._ringToken);
+  }
+  // Kullanıcı aramaya başka yoldan katıldıysa (başlıktaki Katıl, başka bir
+  // arama) zil kartı 30 sn boyunca çalmaya devam ediyordu.
+  document.addEventListener('ts:call', e => { if (e.detail && e.detail.active) dismissRing(); });
   // opts.by: "Herkesi çağır" diyen kişi (yoksa aramayı başlatan gösterilir).
   function ring(gid, opts = {}) {
     const call = G().activeCall(gid);
@@ -544,7 +556,7 @@
     if (window.TSBlock && (window.TSBlock.isBlocked(call.startedBy) || (opts.by && window.TSBlock.isBlocked(opts.by)))) return;
     // Aynı grup için kart zaten çalıyorsa yeniden başlatma (çift işaret / birleşen aramalar).
     if (ringEl && ringEl.isConnected && ringEl.dataset.gid === gid && !opts.by) return;
-    if (ringEl) ringEl.remove();
+    dismissRing();
     const who = opts.by || call.startedBy;
     ringEl = document.createElement('div');
     ringEl.className = 'grp-ring';
@@ -559,19 +571,22 @@
       <button type="button" class="grp-ring-btn is-join" data-ring="join" title="${esc(tr('groups.join'))}" aria-label="${esc(tr('groups.join'))}">${ico('phone', 20) || PHONE_SVG}</button>
       <button type="button" class="grp-ring-btn is-decline" data-ring="decline" title="${esc(tr('groups.decline'))}" aria-label="${esc(tr('groups.decline'))}">${ico('x', 20) || '×'}</button>`;
     document.body.appendChild(ringEl);
-    if (typeof window.startRingLoop === 'function') window.startRingLoop('ring', 30000);
+    let ringToken;
+    if (typeof window.startRingLoop === 'function') ringToken = window.startRingLoop('ring', 30000);
     else if (typeof window.playSound === 'function') window.playSound('on');
     const el = ringEl;
+    el._ringToken = ringToken;
     const timer = setTimeout(() => {
-      if (ringEl === el) { el.remove(); ringEl = null; if (window.stopRingLoop) window.stopRingLoop(); }
+      if (ringEl === el) { el.remove(); ringEl = null; if (window.stopRingLoop) window.stopRingLoop(ringToken); }
     }, 30000);
+    el._ringTimer = timer;
     el.addEventListener('click', e => {
       const b = e.target.closest('[data-ring]');
       if (!b) return;
       clearTimeout(timer);
       el.remove();
       if (ringEl === el) ringEl = null;
-      if (window.stopRingLoop) window.stopRingLoop();
+      if (window.stopRingLoop) window.stopRingLoop(ringToken);
       if (b.dataset.ring === 'join') {
         if (window.TSShell) window.TSShell.setView('group', gid);
         // Arama bu arada bittiyse sessiz başlar: kimse yeniden çaldırılmaz.

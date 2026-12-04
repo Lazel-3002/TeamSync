@@ -924,7 +924,8 @@ function initLuckyWheel() {
     cancelWheelSpin();
     wheelEls.winnerOverlay.classList.add('hidden');
     isWheelSpinning = true;
-    const duration = Math.max(80, Number(payload.duration) || 5200);
+    // Üst sınır: tek bir wheel_spin (duration: 1e12) çarkı herkes için kilitliyordu.
+    const duration = Math.min(15000, Math.max(80, Number(payload.duration) || 5200));
     const spinId = payload.spinId || `legacy-${Date.now()}`;
     activeSpinId = spinId;
     wheelEls.spin.disabled = true;

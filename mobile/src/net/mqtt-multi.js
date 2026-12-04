@@ -42,6 +42,9 @@ export function createMultiBrokerClient(tag, makeClientId) {
     return false;
   };
 
+  // end() çağrılınca kaldırılacak pencere/belge dinleyicileri (her katılışta
+  // yeni istemci kurulur; eskiler bırakılmazsa ölü istemciler bellekte kalır).
+  const cleanups = [];
   const clients = SIGNALING_BROKERS.map((url) => {
     const c = mqtt.connect(url, { clientId: makeClientId(), keepalive: 60, reconnectPeriod: 0, connectTimeout: 6000 });
     let retryDelay = RECONNECT_MIN_MS;
@@ -66,8 +69,15 @@ export function createMultiBrokerClient(tag, makeClientId) {
     });
     // Telefon Wi-Fi ↔ mobil veri arasında geçince ya da uygulama öne gelince
     // uzun beklemeyi atla.
+    const onVisible = () => { if (!document.hidden) retryNow(); };
     window.addEventListener('online', retryNow);
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) retryNow(); });
+    document.addEventListener('visibilitychange', onVisible);
+    cleanups.push(() => {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+      window.removeEventListener('online', retryNow);
+      document.removeEventListener('visibilitychange', onVisible);
+    });
     c.on('connect', () => {
       retryDelay = RECONNECT_MIN_MS;
       if (ended) { try { c.end(true); } catch (e) {} return; }
@@ -102,6 +112,7 @@ export function createMultiBrokerClient(tag, makeClientId) {
     },
     end() {
       ended = true;
+      cleanups.splice(0).forEach(fn => fn());
       clients.forEach(c => { try { c.end(true); } catch (e) {} });
     },
   };

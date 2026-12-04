@@ -38,6 +38,21 @@ function unoCardFaceHTML(card) {
     `<span class="u-corner tl">${v}</span><span class="u-corner br">${v}</span>`;
 }
 
+// Ağdan (kurucudan) gelen oyuncu listesi: yalnızca beklenen alanlar, doğru
+// tiplerle. count eskiden innerHTML'e ham yazılıyordu (kendini host ilan eden
+// bir eş <img onerror> ile kod çalıştırabiliyordu); dizi olmayan / null
+// girdiler de p.id erişiminde çöküyordu.
+function unoSanitizePlayers(list) {
+  if (!Array.isArray(list)) return [];
+  return list.slice(0, 12)
+    .filter(p => p && typeof p === 'object' && typeof p.id === 'string' && p.id && p.id.length <= 128)
+    .map(p => ({
+      id: p.id,
+      name: String(p.name == null ? '' : p.name).slice(0, 40),
+      count: Math.max(0, Math.min(200, Math.floor(Number(p.count)) || 0))
+    }));
+}
+
 function unoInitial(name) {
   const t = String(name || '?').trim();
   return t ? t.charAt(0).toUpperCase() : '?';
@@ -293,7 +308,7 @@ function unoRenderGame() {
         `<div class="u-opp-fan">${minis}</div>` +
         `<div class="u-opp-badge"><span class="u-opp-av">${escapeHtml(unoInitial(p.name))}</span>` +
         `<span class="u-opp-name">${escapeHtml(p.name)}</span>` +
-        `<span class="u-opp-count">${p.count}</span></div>`;
+        `<span class="u-opp-count">${Number(p.count) | 0}</span></div>`;
       opp.appendChild(el);
     }
   }
@@ -967,7 +982,7 @@ function handleUnoMessage(peerId, msg) {
       state.uno.started = msg.started;
       if (msg.maxPlayers) state.uno.maxPlayers = msg.maxPlayers;
       if (msg.rules) state.uno.rules = Object.assign({ stack: false, block: false }, msg.rules);
-      state.uno.players = msg.players || [];
+      state.uno.players = unoSanitizePlayers(msg.players);
       if (!msg.started) {
         unoOpenCard();
         if (state.uno.joinedActivity) {
@@ -990,7 +1005,7 @@ function handleUnoMessage(peerId, msg) {
       const already = state.uno.players.some(p => p.id === peerId);
       if (!already && state.uno.players.length >= state.uno.maxPlayers) return; // koltuk dolu
       if (!already) {
-        state.uno.players.push({ id: peerId, name: msg.name || unoNameOf(peerId), count: 0 });
+        state.uno.players.push({ id: peerId, name: String(msg.name || unoNameOf(peerId)).slice(0, 40), count: 0 });
       }
       unoHostBroadcastLobby();
       unoRenderLobby();
@@ -1011,7 +1026,7 @@ function handleUnoMessage(peerId, msg) {
       // sahte durum/el gönderebiliyordu).
       if (state.uno.host && peerId !== state.uno.host) return;
       state.uno.started = msg.started;
-      state.uno.players = msg.players || [];
+      state.uno.players = unoSanitizePlayers(msg.players);
       state.uno.turnId = msg.turnId;
       state.uno.dir = msg.dir;
       state.uno.color = msg.color;

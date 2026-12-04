@@ -437,7 +437,7 @@ class ActivityDetector {
       const id = exe.toLowerCase();
       this.settings.custom = this.settings.custom.filter(g => g.id !== id);
       this.settings.custom.push({ id, exe, name, path: typeof game.path === 'string' ? game.path.slice(0, 400) : '' });
-      this.settings.hidden = this.settings.hidden.filter(h => h !== `custom:${id}`);
+      this.settings.hidden = this.settings.hidden.filter(h => h.id !== `custom:${id}`);
       this.saveSettings();
       this.rebuildLookup();
       this.schedule(300);

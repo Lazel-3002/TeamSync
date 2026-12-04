@@ -572,8 +572,49 @@
   // Arama yalnızca en az bir CANLI katılımcı varken vardır. Başkaları
   // CALL_STALE boyunca işaret göndermezse düşer; ben ise yalnızca gerçekten o
   // odadaysam ve aramam buysa katılımcıyım (kendi kaydım bayatlayamaz).
+  // Aramanın odası katılınca myCall.room'a yazılır: anahtar yenilenince
+  // callRoomId değişir ama içeridekiler hâlâ eski odadadır (bkz. hopCall).
   function inMyCallSync(rt) {
-    return !!(rt && rt.callRoomId && window.state.room && window.state.room === rt.callRoomId);
+    if (rt && rt.myCall && rt.myCall.hopping) return true;  // yeni odaya geçiliyor
+    const room = (rt && rt.myCall && rt.myCall.room) || (rt && rt.callRoomId);
+    return !!(room && window.state.room && window.state.room === room);
+  }
+
+  // Üye ayrılınca/çıkarılınca anahtar (ve dönem) yenilenir, aramanın oda ID'si
+  // de değişir. Eskiden içeridekiler eski odada kalıyor, beaconLoop onların
+  // aramasını "bitti" sayıp Katıl düğmesini kaldırıyor, sonradan katılan da
+  // yeni odada yalnız kalıyordu — grup ikiye bölünüyordu. Artık içerideki herkes
+  // aynı aramayla (callId) yeni odaya geçer; çıkarılan üye yeni anahtarı
+  // bilmediği için dışarıda kalır.
+  async function hopCall(gid) {
+    let rt = groups.get(gid);
+    if (!rt || !rt.myCall || rt.myCall.hopping || !window.TSRoom) return;
+    const mine = rt.myCall;
+    mine.hopping = true;
+    window.state.roomHopping = true;
+    try {
+      const { id, pw } = await callRoom(rt);
+      if (window.state.room === id) { mine.room = id; return; }
+      window.disconnectApp();
+      await sleep(400);
+      rt = groups.get(gid);
+      if (!rt || rt.myCall !== mine) return;
+      mine.room = id;
+      window.state.isJoining = false;
+      const ptt = localStorage.getItem('teamsync_ptt_enabled') === '1';
+      const ok = await window.TSRoom.start(id, pw, true, ptt, groupTitle(rt), false);
+      rt = groups.get(gid);
+      if (!ok || window.state.room !== id) {
+        mine.hopping = false;
+        if (rt && rt.myCall === mine) endMyCall(rt);
+        return;
+      }
+      showCallScreenNow();
+    } finally {
+      mine.hopping = false;
+      // ts:call olayı gözlemciden (mikro görev) gelir: bayrağı bir tur sonra indir.
+      setTimeout(() => { window.state.roomHopping = false; }, 0);
+    }
   }
 
   function activeCall(rt) {
@@ -607,7 +648,9 @@
     }
     rt.call.participants.set(fid, Date.now());
     if (rt.myCall && rt.myCall.callId !== rt.call.callId && callBefore(rt.call, rt.myCall)) {
-      rt.myCall = { callId: rt.call.callId, startedAt: rt.call.startedAt, startedBy: rt.call.startedBy, ring: !!rt.call.ring };
+      // YERİNDE güncelle: room/hopping alanları (ve hopCall'un tuttuğu nesne
+      // kimliği) korunmalı; yoksa birleşmeden sonraki anahtar yenilemede arama bölünürdü.
+      Object.assign(rt.myCall, { callId: rt.call.callId, startedAt: rt.call.startedAt, startedBy: rt.call.startedBy, ring: !!rt.call.ring });
     }
     if (!rt.seenCalls.has(m.callId)) {
       rt.seenCalls.add(m.callId);
@@ -678,6 +721,11 @@
     for (const gid of Array.from(groups.keys())) {
       const rt = groups.get(gid);
       if (!rt || !rt.myCall) continue;
+      if (rt.myCall.hopping) continue;
+      if (rt.myCall.room && window.state.room === rt.myCall.room && rt.callRoomId && rt.callRoomId !== rt.myCall.room) {
+        hopCall(gid).catch(() => {});
+        continue;
+      }
       if (!inMyCallSync(rt)) { endMyCall(rt); continue; } // aramadan çıkıldı / başka odaya geçildi
       // Bağlanırken (henüz kimseye ulaşmadan) katılımcı ilan edilmez: aksi
       // hâlde ölü bir aramaya "Katıl" diyen herkes hayalet katılımcı olurdu.
@@ -707,7 +755,7 @@
     if (!rt.myCall || rt.myCall.callId !== callId || window.state.room !== roomId) return;
     if (!window.state.isJoining || (window.state.peers && window.state.peers.size)) return;
     if (rt.call && rt.call.callId === callId) rt.call = null;
-    rt.myCall = { callId: crypto.randomUUID(), startedAt: Date.now(), startedBy: me(), ring: false };
+    rt.myCall = { callId: crypto.randomUUID(), startedAt: Date.now(), startedBy: me(), ring: false, room: roomId };
     if (window.TSRoom && typeof window.TSRoom.claimFounder === 'function') window.TSRoom.claimFounder();
     else window.state.isJoining = false;
     publishEvent(gid, 'call.start', { callId: rt.myCall.callId, ring: false }).catch(() => {});
@@ -745,7 +793,7 @@
     const others = current ? Array.from(current.participants.keys()).filter(f => f !== me()) : [];
     if (others.length) {
       const callId = current.callId;
-      const mine = { callId, startedAt: current.startedAt, startedBy: current.startedBy, ring: !!current.ring };
+      const mine = { callId, startedAt: current.startedAt, startedBy: current.startedBy, ring: !!current.ring, room: id };
       rt.myCall = mine;
       window.state.isJoining = true;
       const ok = await window.TSRoom.start(id, pw, true, ptt, title, true);
@@ -763,7 +811,7 @@
       }
       return true;
     }
-    const mine = { callId: crypto.randomUUID(), startedAt: Date.now(), startedBy: me(), ring: ringAll };
+    const mine = { callId: crypto.randomUUID(), startedAt: Date.now(), startedBy: me(), ring: ringAll, room: id };
     rt.myCall = mine;
     window.state.isJoining = false;
     const ok = await window.TSRoom.start(id, pw, true, ptt, title, false);

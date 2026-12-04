@@ -263,7 +263,17 @@
   function onCallEnd() {
     // Discord gibi: sustur/sağır tercihi aramadan sonra da korunur.
     try {
-      localStorage.setItem(MIC_PREF, window.state.selfMicOn === false || window.state.micEnabled === false ? '1' : '0');
+      // Bas-Konuş'ta mikrofon tuşlar arasında hep kapalıdır; bu "susturulmuş"
+      // tercihi sayılmaz. Kaydedilirse bir sonraki katılışta #mic tıklanıyor,
+      // tıklama Bas-Konuş'u kapatıp kullanıcıyı susturuyordu.
+      if (!window.state.pttMode) {
+        // Yalnızca kullanıcının KENDİ tercihi (selfMicOn); kurucu susturması
+        // (micEnabled) bir sonraki açılışa "kendini susturdu" diye taşınmaz.
+        // Sağırken mikrofon zorla kapalıdır; tercih sağırlık öncesi durumdur.
+        const st = window.state;
+        const selfMuted = st.deafened ? st.preDeafenMic === false : st.selfMicOn === false;
+        localStorage.setItem(MIC_PREF, selfMuted ? '1' : '0');
+      }
       localStorage.setItem(DEAF_PREF, window.state.deafened ? '1' : '0');
     } catch (e) {}
     inCall = false;
@@ -282,7 +292,7 @@
       const wantDeaf = localStorage.getItem(DEAF_PREF) === '1';
       const wantMute = localStorage.getItem(MIC_PREF) === '1';
       if (wantDeaf && !window.state.deafened) $('deaf')?.click();
-      else if (wantMute && window.state.micEnabled && !window.state.deafened) $('mic')?.click();
+      else if (wantMute && window.state.micEnabled && !window.state.deafened && !window.state.pttMode) $('mic')?.click();
       renderUserPanel();
     }, 200);
   }
@@ -314,7 +324,11 @@
       railAcc.title = window.state.myName || window.TSUI.tr('acc.title');
     }
     const nameEl = $('up-name');
-    if (nameEl) nameEl.textContent = window.state.myName || '';
+    if (nameEl) {
+      // Takma ad (arkadaşların gördüğü) + benzersiz kullanıcı adı ipucu.
+      nameEl.textContent = window.state.myName || '';
+      nameEl.title = window.state.myUsername ? `@${window.state.myUsername}` : '';
+    }
     const sub = $('up-sub');
     if (sub) {
       const act = window.TSActivity ? window.TSActivity.mine() : null;
@@ -551,7 +565,7 @@
 
   // ---------- Durum izleme ----------
   function syncState() {
-    const loggedIn = !!window.state.friendId && isHidden($('step-auth')) && isHidden($('step-accounts')) && isHidden($('step-name'));
+    const loggedIn = !!window.state.friendId && isHidden($('step-auth')) && isHidden($('step-accounts')) && isHidden($('step-name')) && isHidden($('step-username'));
     if (loggedIn && !active) enter();
     else if (!loggedIn && active) exit();
     const login = $('login');
@@ -565,7 +579,7 @@
 
   function observe() {
     const mo = new MutationObserver(() => syncState());
-    ['step-auth', 'step-accounts', 'step-name', 'step-action', 'step-join', 'step-create', 'step-add-friend', 'login', 'app']
+    ['step-auth', 'step-accounts', 'step-name', 'step-username', 'step-action', 'step-join', 'step-create', 'step-add-friend', 'login', 'app']
       .forEach(id => { const el = $(id); if (el) mo.observe(el, { attributes: true, attributeFilter: ['class'] }); });
   }
 

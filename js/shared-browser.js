@@ -1028,6 +1028,9 @@ function handleSBMessage(peerId, msg) {
   const couldInteractBefore = sbCanInteract();
   if (msg.type === 'sb-start' || msg.type === 'sb-state') {
     if (msg.host === state.myId) return;
+    // Host yalnızca kendini duyurabilir: misafir, host alanına kendi id'sini
+    // yazıp gerçek host'u devirip gezinme/yetki komutları gönderebiliyordu.
+    if (msg.host !== peerId) return;
 
     // Çift-host çakışması (ikisi de aynı anda açtıysa / sb-start kaybolduysa):
     // daha erken başlayan kazanır, kaybeden misafire döner. Host'un 5 sn'lik

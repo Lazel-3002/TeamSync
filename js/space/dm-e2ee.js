@@ -182,8 +182,23 @@
 
   // ------------------------------------------------------------ alma
   const held = new Map();   // fid -> [{ str, deliver, at }]
+  // Bekletme kuyruğu gönderen sayısıyla da sınırlı: herkes kendini farklı bir
+  // gönderen (f) gibi gösteren zarflarla belleği sınırsız şişirebiliyordu.
+  const HOLD_SENDERS = 40;
+  function pruneHeld(now) {
+    held.forEach((list, k) => {
+      const live = list.filter(h => now - h.at < HOLD_MS);
+      if (live.length) held.set(k, live); else held.delete(k);
+    });
+    lastAsk.forEach((at, k) => { if (now - at > 60000) lastAsk.delete(k); });
+  }
   function hold(fid, str, deliver) {
     const now = Date.now();
+    if (!held.has(fid) && held.size >= HOLD_SENDERS) {
+      pruneHeld(now);
+      // Hâlâ doluysa en eski gönderenin kuyruğunu bırak (Map ekleme sırasını korur).
+      if (held.size >= HOLD_SENDERS) held.delete(held.keys().next().value);
+    }
     const list = (held.get(fid) || []).filter(h => now - h.at < HOLD_MS);
     if (list.length >= HOLD_MAX) list.shift();
     list.push({ str, deliver, at: now });

@@ -478,6 +478,8 @@ function createMultiBrokerClient(tag, makeClientId) {
     return false;
   };
 
+  const onlineCleanups = [];
+  const wakeFns = [];
   const clients = SIGNALING_BROKERS.map((url) => {
     const c = mqtt.connect(url, {
       clientId: makeClientId(),
@@ -497,13 +499,31 @@ function createMultiBrokerClient(tag, makeClientId) {
       }, retryDelay);
       retryDelay = Math.min(retryDelay * 2, MQTT_RECONNECT_MAX_MS);
     });
-    // İnternet geri gelince uzun beklemeyi atla.
-    window.addEventListener('online', () => {
+    // İnternet geri gelince uzun beklemeyi atla. Dinleyici end() ile kaldırılır
+    // (yoksa her odaya girişte biten istemciler bellekte kalıyordu).
+    const onOnline = () => {
       if (ended || c.connected || !retryTimer) return;
       clearTimeout(retryTimer);
       retryTimer = null;
       retryDelay = MQTT_RECONNECT_MIN_MS;
       try { c.reconnect(); } catch (e) {}
+    };
+    window.addEventListener('online', onOnline);
+    // Uykudan uyanış: soket çoğu zaman yarı açık kalır ve keepalive fark edene
+    // kadar (~90 sn) "bağlı" görünür. Bekleyen denemeyi iptal et, gecikmeyi
+    // sıfırla ve bağlıysa soketi düşür (close → hemen yeniden bağlanır).
+    wakeFns.push(() => {
+      if (ended) return;
+      clearTimeout(retryTimer);
+      retryTimer = null;
+      retryDelay = MQTT_RECONNECT_MIN_MS;
+      if (c.connected) { try { c.stream && c.stream.destroy(); } catch (e) {} }
+      else { try { c.reconnect(); } catch (e) {} }
+    });
+    onlineCleanups.push(() => {
+      window.removeEventListener('online', onOnline);
+      clearTimeout(retryTimer);
+      retryTimer = null;
     });
     c.on('connect', () => {
       retryDelay = MQTT_RECONNECT_MIN_MS;
@@ -562,8 +582,15 @@ function createMultiBrokerClient(tag, makeClientId) {
       if (cb) setTimeout(() => cb(null), 0);
       return this;
     },
+    // Uykudan uyanınca: bağlı olmayan broker'lara beklemeden yeniden bağlan.
+    nudge() {
+      if (ended) return this;
+      wakeFns.forEach(fn => fn());
+      return this;
+    },
     end(force) {
       ended = true;
+      onlineCleanups.splice(0).forEach(fn => fn());
       clients.forEach(c => { try { c.end(force); } catch (e) {} });
       return this;
     }
@@ -728,7 +755,7 @@ function setupInternetSignaling(roomId, myId, myName) {
           }
         }
         applySharedTurn(data.turn);
-        handlePeerDiscovered({ id: data.id, name: data.name, ip: 'internet', avatar: data.avatar, isFounder: data.isRoomFounder, isModerator: data.isModerator, friendId: data.friendId, joinedAt: data.joinedAt });
+        handlePeerDiscovered({ id: data.id, name: data.name, ip: 'internet', avatar: data.avatar, isFounder: data.isRoomFounder, isModerator: data.isModerator, friendId: data.friendId, joinedAt: data.joinedAt, plat: data.plat });
         if (data.presence && window.TSStatus) window.TSStatus.ingestRoomPresence(data.id, data.presence);
       } else if (data.type === 'signal' && data.target === myId) {
         let peer = state.peers.get(data.id);
@@ -1083,6 +1110,8 @@ window.loginWithAccount = function(acc) {
   // Eski tip profil: yalnızca bu cihazdaki accounts.json'da yaşar, Supabase
   // hesabı yoktur. Bayrak, profil kaydının bulut hesabına yazılmasını önler.
   state.accountKind = 'legacy';
+  state.myUsername = null; // yerel (eski tip) hesapların benzersiz kullanıcı adı yok
+  document.getElementById('my-username')?.classList.add('hidden');
   state.deviceSlot = null;
   state.myName = acc.name;
   state.friendId = acc.id;
@@ -1476,7 +1505,7 @@ function renderFriends() {
             <div class="friend-status fs-dot s-${status} ${isOnline}" id="${safeDomId('status-', fId)}"></div>
           </div>
           <div class="friend-copy">
-            <b class="friend-name">${escapeHtml(f.name)}</b>${window.TSE2E && window.TSE2E.status(fId).mode === 'changed' ? `<span class="friend-key-tag" title="${escapeHtml(t('e2e.keyChanged', { name: f.name || fId }))}">${window.TSUI && window.TSUI.icon ? window.TSUI.icon('alert', 12) : ''}<span>${escapeHtml(t('e2e.badgeChanged'))}</span></span>` : ''}${f.isMuted ?`<span class="friend-muted-tag" title="${escapeHtml(t('friends.mutedBadge'))}">${window.TSUI && window.TSUI.icon ? window.TSUI.icon('bellOff', 12) : ''}<span>${escapeHtml(t('friends.mutedBadge'))}</span></span>` : ''}
+            <b class="friend-name">${escapeHtml(f.name)}</b>${f.username ? `<span class="friend-username" title="${escapeHtml(t('uname.label'))}">@${escapeHtml(f.username)}</span>` : ''}${window.TSE2E && window.TSE2E.status(fId).mode === 'changed' ? `<span class="friend-key-tag" title="${escapeHtml(t('e2e.keyChanged', { name: f.name || fId }))}">${window.TSUI && window.TSUI.icon ? window.TSUI.icon('alert', 12) : ''}<span>${escapeHtml(t('e2e.badgeChanged'))}</span></span>` : ''}${f.isMuted ?`<span class="friend-muted-tag" title="${escapeHtml(t('friends.mutedBadge'))}">${window.TSUI && window.TSUI.icon ? window.TSUI.icon('bellOff', 12) : ''}<span>${escapeHtml(t('friends.mutedBadge'))}</span></span>` : ''}
             ${subHtml}
             ${inRoom ? `<div class="friend-presence"><svg width="8" height="8" viewBox="0 0 24 24" fill="currentColor" stroke="none"><circle cx="12" cy="12" r="12"></circle></svg><span>${escapeHtml(t('friends.inVoice'))}</span></div>` : ''}
           </div>
@@ -2442,6 +2471,8 @@ function publishPresence() {
       online: true,
       id: state.friendId,
       name: state.myName,
+      // un: benzersiz kullanıcı adı (supabase/usernames.sql). Eski sürümler yok sayar.
+      ...(state.myUsername ? { un: state.myUsername } : {}),
       room: state.room || null,
       avatarHash: state.myAvatarHash || null,
       // avatar: eski sürümler için eski Supabase kova adresi (resim değişene
@@ -2585,6 +2616,15 @@ function connectGlobalBroker(session) {
 
           state.friends[data.id].online = true;
           state.friends[data.id].lastSeen = Date.now();
+          // Kullanıcı adı değiştirilemez: ilk görüleni sabitlenir; sonradan
+          // farklı bir ad iddiası (presence konusu kimlik doğrulamasız) yok sayılır.
+          // Yalnızca arkadaşın KENDİ presence konusundan gelen değer kabul edilir.
+          if (typeof data.un === 'string' && /^[A-Za-z0-9_.]{3,20}$/.test(data.un) && !state.friends[data.id].username
+              && topic === `teamsync/user/${data.id}/presence`) {
+            state.friends[data.id].username = data.un;
+            renderFriends();
+            saveProfile();
+          }
           if (data.ak && window.TSE2E) window.TSE2E.onAdvert(data.id, data.ak);
           state.friends[data.id].room = data.room;
           state.friends[data.id].avatarHash = data.avatarHash;
@@ -2685,10 +2725,17 @@ function connectGlobalBroker(session) {
             renderFriends();
           }
         } else if (data.type === 'room_join_request') {
+          // Katılma isteği yalnızca gerçek (geçici olmayan) bir arkadaştan kabul
+          // edilir ve kayıtlı adıyla gösterilir. Eskiden herkes bir arkadaşının
+          // adını yazıp "Kabul" ile oda ID + şifresini alabiliyordu; doğrulanmamış
+          // id ('#' gibi) ile yanıt konusu da MQTT joker karakterine dönüşüyordu.
+          const reqFriend = isValidFriendEventId(data.id) ? state.friends[data.id] : null;
+          if (!reqFriend || reqFriend.temporary) return;
+          const reqName = cleanFriendEventName(reqFriend.name, data.id);
           if (state.room) {
-            showJoinRequestNote(data.id, data.name);
+            showJoinRequestNote(data.id, reqName);
             if (!(window.TSStatus && window.TSStatus.isDnd())) playSound('on');
-            tsNotify('Katılma İsteği', `${data.name} odanıza katılmak istiyor.`);
+            tsNotify('Katılma İsteği', `${reqName} odanıza katılmak istiyor.`);
           } else {
             state.globalMqtt.publish(`teamsync/user/${data.id}/events`, JSON.stringify({
               type: 'room_join_declined',
@@ -2733,14 +2780,18 @@ function connectGlobalBroker(session) {
           // Birebir / toplantı araması (js/teams/direct-call.js): zil çalan kart.
           // Eski istemciler 'call' alanını yok sayıp aşağıdaki davet bildirimini gösterir.
           if (data.call && window.TSDirectCall && window.TSDirectCall.onIncoming(data)) return;
+          // Davet yalnızca gerçek bir arkadaştan; ad, sahte olmasın diye kayıtlı addan.
+          const invFriend = isValidFriendEventId(data.id) ? state.friends[data.id] : null;
+          if (!invFriend || invFriend.temporary) return;
+          if (typeof data.roomId !== 'string' || !data.roomId.trim() || data.roomId.length > 128) return;
           // Davet spamı koruması: aynı kişiden 5 sn içinde gelen tekrar davetleri yok say
           const inviteNow = Date.now();
           if (!state.lastInviteReceivedAt) state.lastInviteReceivedAt = {};
           if (inviteNow - (state.lastInviteReceivedAt[data.id] || 0) >= 5000) {
             state.lastInviteReceivedAt[data.id] = inviteNow;
-            showServerInviteNotification({ id: data.id, name: data.name, roomId: data.roomId, password: data.password });
+            showServerInviteNotification({ id: data.id, name: cleanFriendEventName(invFriend.name, data.id), roomId: data.roomId, password: typeof data.password === 'string' ? data.password : '' });
           }
-        } else if (data.type === 'call_decline' || data.type === 'call_cancel' || data.type === 'call_end') {
+        } else if (data.type === 'call_decline' || data.type === 'call_cancel' || data.type === 'call_end' || data.type === 'call_accept') {
           if (window.TSDirectCall) window.TSDirectCall.onEvent(data);
         } else if (data.type === 'req_profile' || data.type === 'res_profile') {
           if (window.TSProfile) window.TSProfile.onEvent(data);
@@ -3091,10 +3142,39 @@ function applySharedTurn(turnList) {
     typeof (s.username || '') === 'string' && typeof (s.credential || '') === 'string'
   ).slice(0, 4);
   if (!clean.length) return;
-  const serialized = JSON.stringify(clean);
-  if (state.sharedTurnSerialized === serialized) return; // zaten uygulandı
-  state.sharedTurn = clean;
-  state.sharedTurnSerialized = serialized;
+  // Odadaki TÜM üyelerin TURN'leri birleşik ve tekrarsız tutulur. Eskiden tek
+  // bir yuva vardı: farklı TURN'lü iki üyenin hello'ları (1.5–3 sn'de bir)
+  // birbirini eziyor, her seferinde backoff sıfırlanıp henüz bağlanmamış
+  // bağlantılar yeniden başlatılıyordu — relay bağlantısı hiç tamamlanamıyordu.
+  // Aynı adres + kullanıcı adı = aynı girdi: şifre (credential) değiştiyse
+  // YERİNDE güncellenir. Eskiden yenisi sona ekleniyor, getIceServers ilkini
+  // (eski şifreyi) tuttuğu için yenilenen kimlik hiç kullanılmıyordu.
+  const slotOf = s => `${s.urls}|${s.username || ''}`;
+  const merged = Array.isArray(state.sharedTurn) ? state.sharedTurn.slice() : [];
+  // Sınır SUNUCU başınadır, ham girdi başına değil: tek bir Metered hesabı
+  // aynı sunucu için 4 taşıma (udp/tcp/tls…) girdisi paylaşır; ham girdi
+  // sınırı iki böyle üyeyle dolup üçüncü üyenin farklı TURN'ünü dışarıda
+  // bırakıyordu. Kullanıcı adını dönen sağlayıcılar (Cloudflare) da aynı
+  // sunucu sayılır.
+  const hostOf = s => (parseTurnHost(s.urls) || {}).host || s.urls;
+  const hosts = new Set(merged.map(hostOf));
+  let added = 0;
+  clean.forEach(s => {
+    const entry = { urls: s.urls, username: s.username || '', credential: s.credential || '' };
+    const idx = merged.findIndex(m => slotOf(m) === slotOf(entry));
+    if (idx >= 0) {
+      if (merged[idx].credential !== entry.credential) { merged[idx] = entry; added++; }
+      return;
+    }
+    if (merged.length >= 24) return;
+    if (!hosts.has(hostOf(entry)) && hosts.size >= 6) return;
+    hosts.add(hostOf(entry));
+    merged.push(entry);
+    added++;
+  });
+  if (!added) return; // yeni bir sunucu yok: hiçbir şeyi yeniden başlatma
+  state.sharedTurn = merged;
+  state.sharedTurnSerialized = JSON.stringify(merged);
   console.log('🔁 Odadan TURN yapılandırması alındı:', clean.map(s => s.urls).join(', '));
   showToast(t('toast.turnInfoReceived'), 'info');
   // Paylaşılan sunucu adlarını da DoH ile çöz; tamamlanınca bağlanamayan
@@ -3257,7 +3337,9 @@ function finishRoomOperation(operation) {
 
 function roomOperationWasCancelled(operation) {
   if (!operation || !operation.cancelled) return false;
-  disconnectApp();
+  // Bu arada YENİ bir oda işlemi başladıysa (ör. katılma beklerken gelen
+  // aramayı kabul etmek) eski işlemin geç kalan devamı onu bozmasın.
+  if (!activeRoomOperation || activeRoomOperation === operation) disconnectApp();
   return true;
 }
 
@@ -3800,6 +3882,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     }
     document.getElementById('step-accounts').classList.add('hidden');
     document.getElementById('step-name').classList.add('hidden');
+    document.getElementById('step-username').classList.add('hidden');
     document.getElementById('step-auth').classList.remove('hidden');
     if (!supabaseClient) {
       setAuthStatus(t('auth.serverConfigMissing'), true);
@@ -3887,6 +3970,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (!container) return;
     document.getElementById('step-auth').classList.add('hidden');
     document.getElementById('step-name').classList.add('hidden');
+    document.getElementById('step-username').classList.add('hidden');
     document.getElementById('step-accounts').classList.remove('hidden');
     container.innerHTML = '';
 
@@ -4110,15 +4194,15 @@ window.addEventListener('DOMContentLoaded', async () => {
             .eq('id', userId)
             .single();
           if (finalResult.data) {
-            loginWithProfileData(finalResult.data, verifiedSlot);
+            await ensureUsernameThenLogin(userId, finalResult.data, verifiedSlot);
             return;
           }
           throw insertError;
         }
         
-        loginWithProfileData(newProfile, verifiedSlot);
+        await ensureUsernameThenLogin(userId, newProfile, verifiedSlot);
       } else {
-        loginWithProfileData(profile, verifiedSlot);
+        await ensureUsernameThenLogin(userId, profile, verifiedSlot);
       }
     } catch (e) {
       console.error("Load profile error:", e);
@@ -4126,6 +4210,143 @@ window.addEventListener('DOMContentLoaded', async () => {
       document.getElementById('step-auth').classList.remove('hidden');
       setAuthStatus(t('auth.profileLoadFailed') + e.message, true);
     }
+  }
+
+  // ---- Benzersiz kullanıcı adı ("gerçek ad") + takma ad --------------------
+  // Bulut hesabının kullanıcı adı yoksa (yeni hesap ya da bu özellikten önce
+  // açılmış hesap) giriş tamamlanmadan bir kez sorulur. Benzersizlik sunucuda
+  // atomik olarak sağlanır (supabase/usernames.sql: claim_username). Tablo yoksa
+  // ya da sunucuya ulaşılamıyorsa giriş ENGELLENMEZ, bir sonraki girişte sorulur.
+  const USERNAME_RE = /^[A-Za-z0-9_.]{3,20}$/;
+  function hideLoginSteps() {
+    ['step-auth', 'step-accounts', 'step-name', 'step-username'].forEach(id => document.getElementById(id)?.classList.add('hidden'));
+  }
+  async function fetchMyUsername(userId) {
+    try {
+      const { data, error } = await supabaseClient.from('usernames').select('username').eq('user_id', userId).maybeSingle();
+      if (error) return { ok: false, error };
+      return { ok: true, username: data && typeof data.username === 'string' ? data.username : null };
+    } catch (e) {
+      return { ok: false, error: e };
+    }
+  }
+  async function ensureUsernameThenLogin(userId, profile, verifiedSlot) {
+    const res = await fetchMyUsername(userId);
+    if (res.ok && !res.username) {
+      state.myUsername = null;
+      showUsernameStep(userId, profile, verifiedSlot);
+      return;
+    }
+    if (!res.ok) console.warn('Kullanıcı adı okunamadı; giriş sürüyor:', res.error && (res.error.message || res.error.code));
+    state.myUsername = res.ok ? res.username : null;
+    loginWithProfileData(profile, verifiedSlot);
+  }
+  function suggestUsername(name) {
+    const map = { 'ç': 'c', 'ğ': 'g', 'ı': 'i', 'İ': 'i', 'ö': 'o', 'ş': 's', 'ü': 'u', 'Ç': 'c', 'Ğ': 'g', 'Ö': 'o', 'Ş': 's', 'Ü': 'u' };
+    const clean = String(name || '').replace(/[çğıİöşüÇĞÖŞÜ]/g, ch => map[ch] || '')
+      .replace(/\s+/g, '_').replace(/[^A-Za-z0-9_.]/g, '').slice(0, 20);
+    return clean.length >= 3 ? clean : '';
+  }
+  let unameCtx = null;
+  let unameCheckTimer = null;
+  let unameCheckSeq = 0;
+  function setUnameStatus(text, kind) {
+    const el = document.getElementById('uname-status');
+    if (!el) return;
+    el.textContent = text || '';
+    el.className = 'uname-status' + (kind ? ` is-${kind}` : '');
+  }
+  function checkUsernameSoon() {
+    clearTimeout(unameCheckTimer);
+    const input = document.getElementById('uname-input');
+    const v = (input && input.value || '').trim();
+    if (!v) { setUnameStatus('', ''); return; }
+    if (!USERNAME_RE.test(v)) { setUnameStatus(t('uname.invalid'), 'bad'); return; }
+    setUnameStatus(t('uname.checking'), '');
+    const seq = ++unameCheckSeq;
+    unameCheckTimer = setTimeout(async () => {
+      try {
+        const { data, error } = await supabaseClient.rpc('username_available', { p_name: v });
+        if (seq !== unameCheckSeq) return;
+        if (error) { setUnameStatus('', ''); return; }
+        setUnameStatus(data ? t('uname.available') : t('uname.taken'), data ? 'ok' : 'bad');
+      } catch (e) {
+        if (seq === unameCheckSeq) setUnameStatus('', '');
+      }
+    }, 400);
+  }
+  function showUsernameStep(userId, profile, verifiedSlot) {
+    unameCtx = { userId, profile, verifiedSlot };
+    hideLoginSteps();
+    document.getElementById('step-username').classList.remove('hidden');
+    const nick = document.getElementById('uname-nick');
+    const input = document.getElementById('uname-input');
+    const current = profile && typeof profile.name === 'string' && profile.name !== 'Anonim' ? profile.name : '';
+    if (nick) nick.value = current;
+    if (input) { input.value = suggestUsername(current); input.focus(); }
+    setUnameStatus('', '');
+    if (input && input.value) checkUsernameSoon();
+  }
+  let unameBusy = false;
+  async function submitUsername() {
+    // Enter basılı tutulunca (otomatik tekrar) birden çok istek gitmesin.
+    if (!unameCtx || unameBusy) return;
+    const btn = document.getElementById('uname-submit');
+    const input = document.getElementById('uname-input');
+    const nickInput = document.getElementById('uname-nick');
+    const uname = (input && input.value || '').trim();
+    if (!USERNAME_RE.test(uname)) { setUnameStatus(t('uname.invalid'), 'bad'); input && input.focus(); return; }
+    const nick = ((nickInput && nickInput.value) || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 20) || uname;
+    unameBusy = true;
+    if (btn) btn.disabled = true;
+    try {
+      const { data, error } = await supabaseClient.rpc('claim_username', { p_name: uname });
+      if (error) throw error;
+      if (data === 'taken') { setUnameStatus(t('uname.taken'), 'bad'); input && input.focus(); return; }
+      if (data === 'invalid') { setUnameStatus(t('uname.invalid'), 'bad'); return; }
+      if (data !== 'ok' && data !== 'already') throw new Error(String(data || 'unknown'));
+      // 'already': aynı hesap başka bir cihazdan az önce almış — gerçek adı oku.
+      const { userId, profile, verifiedSlot } = unameCtx;
+      const mine = await fetchMyUsername(userId);
+      // 'already' ise yazılan değil hesabın GERÇEK adı kullanılır; okunamadıysa
+      // hiç yayınlanmaz (arkadaşlar ilk gördüğünü sabitler).
+      state.myUsername = (mine.ok && mine.username) || (data === 'ok' ? uname : null);
+      if (nick !== profile.name) {
+        const { error: upErr } = await supabaseClient.from('profiles').update({ name: nick }).eq('id', userId);
+        if (upErr) console.warn('Takma ad kaydedilemedi, sonraki profil kaydında yazılacak:', upErr.message || upErr);
+        // Başarısız olsa da yerelde uygulanır; sonraki saveProfile (name: myName) sunucuya yazar.
+        profile.name = nick;
+      }
+      unameCtx = null;
+      setUnameStatus('', '');
+      loginWithProfileData(profile, verifiedSlot);
+    } catch (e) {
+      console.error('Kullanıcı adı alınamadı:', e);
+      setUnameStatus(isServerUnreachable(e) ? t('auth.serverUnreachable') : t('uname.failed'), 'bad');
+    } finally {
+      unameBusy = false;
+      if (btn) btn.disabled = false;
+    }
+  }
+  // Yanlışlıkla açılan yeni hesap / yanlış kod: kullanıcı adı adımından hesap
+  // listesine dönülebilsin (oturum yalnızca bu cihazda kapatılır).
+  document.getElementById('uname-back')?.addEventListener('click', async () => {
+    unameCtx = null;
+    setUnameStatus('', '');
+    try { await supabaseClient.auth.signOut({ scope: 'local' }); } catch (e) {}
+    await renderDeviceAccounts();
+  });
+  document.getElementById('uname-input')?.addEventListener('input', checkUsernameSoon);
+  document.getElementById('uname-submit')?.addEventListener('click', submitUsername);
+  ['uname-input', 'uname-nick'].forEach(id => document.getElementById(id)?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); submitUsername(); }
+  }));
+
+  function renderMyUsername() {
+    const el = document.getElementById('my-username');
+    if (!el) return;
+    el.textContent = state.myUsername ? `@${state.myUsername}` : '';
+    el.classList.toggle('hidden', !state.myUsername);
   }
 
   function loginWithProfileData(profile, verifiedSlot) {
@@ -4170,11 +4391,10 @@ window.addEventListener('DOMContentLoaded', async () => {
       document.getElementById('my-avatar-default').style.display = 'flex';
     }
 
-    document.getElementById('step-auth').classList.add('hidden');
-    document.getElementById('step-accounts').classList.add('hidden');
-    document.getElementById('step-name').classList.add('hidden');
+    hideLoginSteps();
     document.getElementById('step-action').classList.remove('hidden');
     document.querySelector('.login-card').classList.add('expanded');
+    renderMyUsername();
 
     // Kendi kendini onarma: bu slotun satırı, girişin döndürdüğü profille
     // düzeltilir (eskiden yanlış slota yazılmış kimlik burada düzelir).
@@ -4193,6 +4413,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   btnNextName.addEventListener('click', () => {
     const n = nameInp.value.trim() || 'Anonim';
     state.accountKind = 'legacy';
+    state.myUsername = null;
     state.myName = n;
     state.friendId = `KNK-${crypto.randomUUID().toUpperCase()}`;
     switchDMAccount();
@@ -4535,7 +4756,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     const list = document.getElementById('server-friends-list');
     if (!list) return;
     list.innerHTML = '';
-    const onlineFriends = Object.keys(state.friends).filter(fId => state.friends[fId].online);
+    const onlineFriends = Object.keys(state.friends).filter(fId => state.friends[fId].online && !state.friends[fId].temporary)  // geçici kayıtlar daveti alamaz (alıcı yok sayar);
     
     if (onlineFriends.length === 0) {
       list.innerHTML = '<li class="muted" style="text-align: center; padding: 16px;">Şu an çevrimiçi arkadaşın yok.</li>';
@@ -4613,7 +4834,12 @@ window.addEventListener('DOMContentLoaded', async () => {
     // RNNoise kişisel bir mikrofondur: oda/kurucu ayarından bağımsız olarak
     // yalnızca bu kullanıcının gönderdiği sesi filtreler.
     state.useAI = localStorage.getItem(USER_NOISE_SUPPRESSION_KEY) !== '0';
+    // Bas-Konuş'a girmeden önceki kendi mikrofon tercihi (Bas-Konuş kapanınca
+    // ona dönülür). applyPttMode(true) aşağıda çağrıldığında pttMode zaten true
+    // olduğu için kaydı burada yapılır.
+    if (pttMode && !state.pttMode) state.prePttMic = state.selfMicOn !== false;
     state.pttMode = pttMode;
+    if (!pttMode) document.getElementById('ptt')?.classList.add('hidden');
     state.isRoomFounder = !isJoining;
     state.friendsOnlyMode = false;
     state.moderators = new Set();
@@ -4745,7 +4971,10 @@ window.addEventListener('DOMContentLoaded', async () => {
       if (state.peers.size === 0) {
         finishRoomOperation(roomOperation);
         disconnectApp();
-        document.getElementById('error-text').textContent = "Böyle bir sunucu bulunamadı veya bağlantı zaman aşımına uğradı. Lütfen ID'yi kontrol edin.";
+        // Birebir arama odası (dc-): arayan vazgeçmiş/kapatmış — "sunucu yok" yanıltıcı.
+        document.getElementById('error-text').textContent = String(roomId).startsWith('dc-')
+          ? t('call.ended')
+          : "Böyle bir sunucu bulunamadı veya bağlantı zaman aşımına uğradı. Lütfen ID'yi kontrol edin.";
         document.getElementById('error-modal').classList.remove('hidden');
       }
     }, 15000);
@@ -4858,14 +5087,20 @@ function playRingOnce(kind) {
 // Zil sesi seçimi (Ayarlar > Ses > Arama sesleri) js/call-sounds.js'te:
 // TSCallSounds varsa tüm zil çağrıları ona gider, yoksa eski sentezli ses çalar.
 let ringLoopTimer = null;
-function stopRingLoop() {
+// Zil sahibi: startRingLoop bir jeton döndürür; stopRingLoop(jeton) yalnızca o
+// zil hâlâ çalıyorsa durdurur. Eskiden gelen arama kartını kapatmak, kendi
+// giden aramanın çalma sesini de susturuyordu. Jetonsuz çağrı her şeyi durdurur.
+let ringLoopOwner = 0;
+function stopRingLoop(token) {
+  if (token !== undefined && token !== ringLoopOwner) return;
   if (ringLoopTimer) { clearInterval(ringLoopTimer); ringLoopTimer = null; }
   if (window.TSCallSounds) window.TSCallSounds.stop();
 }
 // maxMs sonrası kendiliğinden durur; tekrar çağrılırsa öncekini değiştirir.
 function startRingLoop(kind, maxMs = 30000) {
   stopRingLoop();
-  if (window.TSCallSounds) { window.TSCallSounds.start(kind, maxMs); return; }
+  const token = ++ringLoopOwner;
+  if (window.TSCallSounds) { window.TSCallSounds.start(kind, maxMs); return token; }
   try { playRingOnce(kind); } catch (e) { console.error('Ring error:', e); }
   const period = kind === 'ringback' ? 3000 : 2200;
   const started = Date.now();
@@ -4873,9 +5108,74 @@ function startRingLoop(kind, maxMs = 30000) {
     if (Date.now() - started >= maxMs) { stopRingLoop(); return; }
     try { playRingOnce(kind); } catch (e) { stopRingLoop(); }
   }, period);
+  return token;
 }
 window.startRingLoop = startRingLoop;
 window.stopRingLoop = stopRingLoop;
+
+// USB/Bluetooth kulaklık çıkarılınca ya da yeniden bağlanınca mikrofon parçası
+// 'ended' olur. Eskiden bunu dinleyen yoktu: seviye göstergesi düz kalıyor,
+// karşı taraf hiçbir şey duymuyordu ve kullanıcıya haber verilmiyordu. Artık
+// mikrofon zinciri kendiliğinden yeniden kurulur (seçili cihaz yoksa varsayılan
+// cihaza düşülür) ve yeni parça tüm bağlantılara replaceTrack ile verilir.
+// Not: kendi track.stop() çağrılarımız 'ended' tetiklemez.
+// Kayıtlı mikrofon geri takılınca (ve şu an başka bir cihaz kullanılıyorsa)
+// ona geri dönülür.
+let micReturnTimer = null;
+function hookMicDeviceReturn() {
+  if (state.micReturnHooked || !navigator.mediaDevices) return;
+  state.micReturnHooked = true;
+  navigator.mediaDevices.addEventListener('devicechange', () => {
+    clearTimeout(micReturnTimer);
+    micReturnTimer = setTimeout(async () => {
+      if (!state.room || !state.rawMicStream) return;
+      const cur = state.rawMicStream.getAudioTracks()[0];
+      try {
+        // Mikrofon parçası ölü kaldıysa (kopma >~20 sn sürüp otomatik denemeler
+        // tükendiyse) cihaz geri gelince yeniden kur.
+        if (cur && cur.readyState === 'ended') {
+          await setupLocalAudio({ keepSavedMic: true });
+          if (typeof setupVUMeter === 'function') setupVUMeter();
+          return;
+        }
+        // setupLocalAudio'nun AÇACAĞI cihazla karşılaştır (Ayarlar önizlemesi
+        // kayıtlı değerin önüne geçer); yoksa her devicechange boşuna yeniden
+        // kurulum yapıyordu.
+        const wanted = getActiveMicDeviceId();
+        if (!wanted || wanted === 'default') return;
+        const curId = cur && cur.getSettings ? cur.getSettings().deviceId : '';
+        if (curId === wanted) return;
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        if (!devices.some(d => d.kind === 'audioinput' && d.deviceId === wanted)) return;
+        await setupLocalAudio({ keepSavedMic: true });
+        if (typeof setupVUMeter === 'function') setupVUMeter();
+      } catch (e) {
+        console.warn('Kayıtlı mikrofona dönülemedi:', e && e.message ? e.message : e);
+      }
+    }, 1000);
+  });
+}
+
+function watchMicTrackEnded(raw) {
+  hookMicDeviceReturn();
+  const track = raw && raw.getAudioTracks()[0];
+  if (!track) return;
+  track.addEventListener('ended', () => {
+    let attempt = 0;
+    const retry = () => {
+      if (state.rawMicStream !== raw || !state.room) return;
+      attempt++;
+      console.warn(`Mikrofon kesildi; yeniden açılıyor (deneme ${attempt})`);
+      setupLocalAudio({ keepSavedMic: true })
+        .then(() => { if (typeof setupVUMeter === 'function') setupVUMeter(); })
+        .catch(err => {
+          console.warn('Mikrofon yeniden açılamadı:', err && err.message ? err.message : err);
+          if (attempt < 5) setTimeout(retry, 2000 * attempt);
+        });
+    };
+    setTimeout(retry, 800);
+  }, { once: true });
+}
 
 async function setupLocalAudio(options = {}) {
   const generation = ++state.audioSetupGeneration;
@@ -4938,7 +5238,9 @@ async function setupLocalAudio(options = {}) {
     raw = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
   } catch (error) {
     if (!selectedMicId) throw error;
-    localStorage.removeItem(USER_MIC_DEVICE_KEY);
+    // Kopma sonrası kurtarmada kayıtlı mikrofon SİLİNMEZ: kulaklık geri gelince
+    // (devicechange) ona dönülür. Diğer durumlarda eski davranış: cihaz yok.
+    if (!options.keepSavedMic) localStorage.removeItem(USER_MIC_DEVICE_KEY);
     delete audioConstraints.deviceId;
     raw = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
   }
@@ -4949,6 +5251,7 @@ async function setupLocalAudio(options = {}) {
   }
 
   state.rawMicStream = raw;
+  watchMicTrackEnded(raw);
 
   const AudioContextClass = window.AudioContext || window.webkitAudioContext;
   let vuCtx;
@@ -5151,6 +5454,7 @@ function setupVUMeter() {
   let lastDbText = '';
   let lastGateTarget = -1;
   let lastGateNode = null;
+  let gateHoldUntil = 0;
   let lastMeterPct = -1;
   let lastUiActive = true;
 
@@ -5176,7 +5480,10 @@ function setupVUMeter() {
       updateSettingsMicMeter(0);
     }
 
-    const isSpeaking = pct > state.micThreshold;
+    // Kapı kapanmadan önce ~250 ms bekler: hece sonları ve kısa duraklamalar
+    // 50 ms'lik kontrol aralığında kesilmesin.
+    if (pct > state.micThreshold) gateHoldUntil = Date.now() + 250;
+    const isSpeaking = pct > state.micThreshold || Date.now() < gateHoldUntil;
 
     // Yankı Kalkanı: karşı taraf konuşurken (sesi bizim hoparlörden çalıp
     // mikrofona geri sızabilirken) mikrofonu kıs. AEC'nin kaçırdığı yankıyı
@@ -5263,10 +5570,18 @@ function applySpeakerTo(el) {
     // varsayılana dönmezsek ses "geliyor ama duyulmuyor" gibi görünür.
     console.warn('setSinkId başarısız, varsayılan hoparlöre dönülüyor:', e && e.message ? e.message : e);
     if (id) {
-      localStorage.removeItem(USER_SPEAKER_DEVICE_KEY);
-      settingsPreview.speakerDeviceId = null;
+      // Kayıtlı cihaz SİLİNMEZ: Bluetooth kulaklık yeniden bağlanırken kısa süre
+      // görünmeyebilir; silinirse geri gelince ses dizüstü hoparlörde kalıyordu.
+      // Şimdilik varsayılana dönülür, cihaz geri gelince 'devicechange'
+      // applySpeakerToAll() ile kayıtlı cihaz yeniden uygulanır.
+      if (settingsPreview.speakerDeviceId === id) settingsPreview.speakerDeviceId = null;
       el.setSinkId('').catch(() => {});
-      showToast(t('toast.audioDeviceNotFound'), 'warn');
+      // Her ses elementi için ayrı uyarı yerine tek bir uyarı.
+      const now = Date.now();
+      if (now - (state.lastSpeakerMissingToastAt || 0) > 10000) {
+        state.lastSpeakerMissingToastAt = now;
+        showToast(t('toast.audioDeviceNotFound'), 'warn');
+      }
     }
   });
 }
@@ -5369,6 +5684,8 @@ async function handlePeerDiscovered(peer) {
     if (peer.friendId) existing.friendId = peer.friendId;
     // Giriş damgası hello ile gelir (keşif anında bilinmeyebilir).
     if (typeof peer.joinedAt === 'number' && peer.joinedAt > 0) existing.joinedAt = peer.joinedAt;
+    // Telefon istemcisi hello'da plat:'android' yollar (kurucu olamaz, bkz. canBeFounder).
+    if (typeof peer.plat === 'string' && peer.plat) existing.plat = peer.plat.slice(0, 16);
     if (existing.name !== peer.name) {
       existing.name = peer.name;
       // Satırdaki gerçek ismi güncelle; ekranda lakap varsa lakap kalır.
@@ -5447,11 +5764,36 @@ async function handlePeerDiscovered(peer) {
   const created = state.peers.get(peer.id);
   if (created && peer.friendId) created.friendId = peer.friendId;
   if (created && typeof peer.joinedAt === 'number' && peer.joinedAt > 0) created.joinedAt = peer.joinedAt;
+  if (created && typeof peer.plat === 'string' && peer.plat) created.plat = peer.plat.slice(0, 16);
   showToast(displayName(peer.id, peer.name) + ' ' + t('toast.peerFound'), 'info');
 }
 
+// Uyku/uyanma: bilgisayar uyurken zamanlayıcılar durur; uyanınca ilk taramada
+// her eşin lastSeen'i 30 sn'den eski görünüp HEPSİ düşürülüyordu. Uyanınca
+// eşlere toparlanma süresi tanınır, ICE backoff'u sıfırlanır ve MQTT beklemeden
+// yeniden bağlanır.
+function recoverAfterWake() {
+  const now = Date.now();
+  state.peers.forEach(peer => {
+    peer.lastSeen = now;
+    peer.lastRestartAt = 0;
+    peer.restartBackoffStep = 0;
+  });
+  try { if (mqttClient && typeof mqttClient.nudge === 'function') mqttClient.nudge(); } catch (e) {}
+  try { if (state.globalMqtt && typeof state.globalMqtt.nudge === 'function') state.globalMqtt.nudge(); } catch (e) {}
+}
+try {
+  window.electronAPI?.onPowerEvent?.(name => { if (name === 'resume') recoverAfterWake(); });
+} catch (e) {}
+let lastPeerSweepAt = Date.now();
+
 setInterval(() => {
   const now = Date.now();
+  // Tarama aralığı (5 sn) yerine 30 sn'den uzun boşluk = süreç askıdaydı (uyku).
+  // power 'resume' olayı bu taramadan sonra gelebilir; burada da yakalanır.
+  const gap = now - lastPeerSweepAt;
+  lastPeerSweepAt = now;
+  if (gap > 30000) { recoverAfterWake(); return; }
   state.peers.forEach((peer, id) => {
     if (peer.lastSeen && now - peer.lastSeen > 12000) {
       // MQTT geçici koparsa bile WebRTC bağlantısı sağlamsa peer'ı düşürme.
@@ -5525,7 +5867,10 @@ function removePeer(peerId) {
 
   // Lobby cleanup on peer disconnect
   let lobbyChanged = false;
-  state.lobbies.forEach((lob, index) => {
+  // Boş kalan lobiler döngüden SONRA silinir: forEach içinde splice bir sonraki
+  // lobiyi atlatıyor, ayrılan kişi orada hayalet olarak kalıyordu.
+  const emptiedLobbies = new Set();
+  state.lobbies.forEach((lob) => {
     const wasPlayer = lob.players.some(p => p.id === peerId);
     const wasSpectator = lob.spectators.some(s => s.id === peerId);
     
@@ -5544,11 +5889,12 @@ function removePeer(peerId) {
             state.isLobbyHost = true;
           }
         } else {
-          state.lobbies.splice(index, 1);
+          emptiedLobbies.add(lob);
         }
       }
     }
   });
+  if (emptiedLobbies.size) state.lobbies = state.lobbies.filter(lob => !emptiedLobbies.has(lob));
 
   if (lobbyChanged) {
     updateActivityCounts();
@@ -7245,12 +7591,20 @@ function saveRoomBans(roomId) {
 // kurucu olur. Giriş damgası (joinedAt) sahibinin hello'suyla yayıldığı için
 // her istemci aynı sıralamayı hesaplar; eşitlikte id ile kırılır, böylece
 // split-brain olmaz. (item 4)
+// Telefon istemcisi (mobile/) kurucu duyurusu (founder_claim) yapmaz ve devir
+// mesajını anlamaz; kurucu seçilirse odada kimse yönetim yapamaz. Halef ve
+// devir adaylarından çıkarılır.
+function canBeFounder(peer) {
+  return !!peer && !peer.plat;
+}
+
 function founderSuccessorId() {
   const alive = [];
   if (state.myId) alive.push({ id: state.myId, joinedAt: state.joinedAt || 0 });
   state.peers.forEach((peer, id) => {
     if (id === state.founderId) return;
     if (state.bannedIds && state.bannedIds.has(id)) return;
+    if (!canBeFounder(peer)) return;
     alive.push({ id, joinedAt: peer.joinedAt || 0 });
   });
   // Damgası bilinmeyen (0) kişiler en sona düşmeli; yoksa hello'su henüz
@@ -7574,6 +7928,7 @@ function evaluateAutoHost() {
 // Kurucu devri ("Devret" düğmesi ve otomatik devir). Ayarlar mesajla taşınır.
 function transferFounderTo(peerId, opts = {}) {
   if (!state.isRoomFounder || !state.peers.has(peerId)) return false;
+  if (!canBeFounder(state.peers.get(peerId))) return false;
   const term = (state.founderTerm || 0) + 1;
   const settings = founderSettingsSnapshot();
   const fromId = state.myId;
@@ -8669,10 +9024,19 @@ async function checkTextWithAI(text) {
          "sikişmek", "sevişelim mi", "bana meme at", "kalktı", "azdırıcı",
          "soyun", "bakire misin", "amını yalayım", "götünü sikerim", "sikiş", "göğüslerini aç"
        ];
-       const sentences = [text, ...inappropriatePhrases];
-       const embeddings = await state.useModel.embed(sentences);
-       const embeddingsArray = embeddings.arraySync();
-       const targetEmbedding = embeddingsArray[0];
+       // Sabit ifadelerin vektörleri bir kez hesaplanır; dönen tensörler her
+       // seferinde serbest bırakılır (yoksa her mesajda GPU/bellek sızıyordu).
+       if (!state.sfwPhraseEmbeddings || state.sfwPhraseModel !== state.useModel) {
+         const phraseTensor = await state.useModel.embed(inappropriatePhrases);
+         try { state.sfwPhraseEmbeddings = phraseTensor.arraySync(); }
+         finally { if (phraseTensor && typeof phraseTensor.dispose === 'function') phraseTensor.dispose(); }
+         state.sfwPhraseModel = state.useModel;
+       }
+       const textTensor = await state.useModel.embed([text]);
+       let targetEmbedding;
+       try { targetEmbedding = textTensor.arraySync()[0]; }
+       finally { if (textTensor && typeof textTensor.dispose === 'function') textTensor.dispose(); }
+       const embeddingsArray = [targetEmbedding, ...state.sfwPhraseEmbeddings];
        
        let maxSimilarity = 0;
        for (let i = 1; i < embeddingsArray.length; i++) {
@@ -8960,7 +9324,10 @@ const USER_MIC_VOLUME_KEY = 'teamsync_mic_volume';
 const USER_SPEAKER_VOLUME_KEY = 'teamsync_speaker_volume';
 const USER_STREAM_PREVIEWS_KEY = 'teamsync_stream_previews';
 const USER_STREAM_FPS_KEY = 'teamsync_stream_fps';
-const USER_SHARE_SYSTEM_AUDIO_KEY = 'teamsync_share_system_audio';
+// v2: eski anahtar varsayılan AÇIK'tı ve Ayarlar'da her Kaydet '1' yazıyordu;
+// yankı düzeltmesinin (varsayılan KAPALI) mevcut kullanıcılara da ulaşması için
+// yeni anahtar. Kullanıcı bilerek açarsa yeni anahtara '1' yazılır.
+const USER_SHARE_SYSTEM_AUDIO_KEY = 'teamsync_share_system_audio_v2';
 const USER_SPEAKER_DEVICE_KEY = 'teamsync_speaker_id';
 
 // ---- Ayarlar önizleme durumu ---------------------------------------------
@@ -9113,7 +9480,7 @@ const I18N = {
     'menu.friends': 'Arkadaşlar',
     'menu.noFriends': 'Henüz hiç arkadaşın yok.',
     'menu.switchAccount': 'Hesap Değiştir',
-    'menu.changeName': 'Adı Değiştir',
+    'menu.changeName': 'Takma Adı Değiştir',
     'menu.copyId': "ID'yi Kopyala",
     'menu.invites': 'Davetler',
     'menu.addFriend': 'Arkadaş Ekle',
@@ -9411,7 +9778,7 @@ const I18N = {
     'menu.friends': 'Friends',
     'menu.noFriends': 'You do not have any friends yet.',
     'menu.switchAccount': 'Switch Account',
-    'menu.changeName': 'Change Name',
+    'menu.changeName': 'Change Nickname',
     'menu.copyId': 'Copy ID',
     'menu.invites': 'Invites',
     'menu.addFriend': 'Add Friend',
@@ -11257,6 +11624,10 @@ function stopSettingsMicTest() {
   updateSettingsMicMeter(0);
   if (!state.settingsMicTestOwnsStream) return;
   state.settingsMicTestOwnsStream = false;
+  // Test oda dışında başlatılmış ama bu arada bir odaya/aramaya girilmişse
+  // akış artık aramanın mikrofonudur: kapatılırsa kullanıcı aramanın geri
+  // kalanında herkese sessiz kalıyordu.
+  if (state.room) return;
   state.audioSetupGeneration++;
   if (state.rawMicStream) state.rawMicStream.getTracks().forEach(track => track.stop());
   if (state.localStream) state.localStream.getTracks().forEach(track => track.stop());
@@ -11556,7 +11927,7 @@ function openUserSettings(panel = 'general') {
   document.getElementById('user-quality-select').value = localStorage.getItem(USER_QUALITY_KEY) || document.getElementById('quality-select').value || 'medium';
   document.getElementById('user-stream-fps').value = localStorage.getItem(USER_STREAM_FPS_KEY) || '30';
   document.getElementById('user-stream-previews').checked = localStorage.getItem(USER_STREAM_PREVIEWS_KEY) !== '0';
-  document.getElementById('user-share-system-audio').checked = localStorage.getItem(USER_SHARE_SYSTEM_AUDIO_KEY) !== '0';
+  document.getElementById('user-share-system-audio').checked = localStorage.getItem(USER_SHARE_SYSTEM_AUDIO_KEY) === '1';
   applyMicrophoneVolume(readPercentPreference(USER_MIC_VOLUME_KEY), false);
   applySpeakerVolume(readPercentPreference(USER_SPEAKER_VOLUME_KEY), false);
   populateSettingsAudioDevices();
@@ -11881,8 +12252,16 @@ function bindUI() {
 
   const micThresh = document.getElementById('mic-thresh');
   if (micThresh) {
+    // Kaydırıcı gerçek eşikten başlar (eskiden 20 gösterip eşik 3'tü: ilk
+    // dokunuşta eşik 3→~20 sıçrayıp sessiz konuşmayı kesiyordu) ve kaydedilir.
+    const savedThresh = parseInt(localStorage.getItem('teamsync_mic_threshold'), 10);
+    if (Number.isFinite(savedThresh) && savedThresh >= 0 && savedThresh <= 100) state.micThreshold = savedThresh;
+    micThresh.value = String(state.micThreshold);
     micThresh.addEventListener('input', e => {
-      state.micThreshold = parseInt(e.target.value);
+      const v = parseInt(e.target.value, 10);
+      if (!Number.isFinite(v)) return;
+      state.micThreshold = v;
+      try { localStorage.setItem('teamsync_mic_threshold', String(v)); } catch (err) {}
     });
   }
 
@@ -11917,7 +12296,10 @@ function bindUI() {
     }
 
     if (state.pttMode) {
+      // Bas-Konuş'tayken mikrofon düğmesi = "Bas-Konuş'u bırak ve konuş".
+      // Eskiden sonuç Bas-Konuş öncesi tercihe göre bazen açık bazen kapalıydı.
       applyPttMode(false);
+      if (state.micEnabled) { playSound('on'); return; }
     }
     
     if (state.deafened) {
@@ -11940,7 +12322,8 @@ function bindUI() {
         setMicEnabled(false);
       }
     } else {
-      if (state.preDeafenMic) {
+      // Bas-Konuş'ta mikrofon yalnızca tuşla açılır; sağırlık kalkınca açılmaz.
+      if (state.preDeafenMic && !state.pttMode) {
         setMicEnabled(true);
       }
     }
@@ -11959,6 +12342,7 @@ function bindUI() {
       stopScreenShare();
       playSound('off');
     } else {
+      if (state.shareStarting) return;
       await showShareModal();
       playSound('on');
     }
@@ -12197,7 +12581,7 @@ function bindUI() {
           };
 
           actionsDiv.appendChild(modBtn);
-          actionsDiv.appendChild(transferBtn);
+          if (canBeFounder(peer)) actionsDiv.appendChild(transferBtn);
           actionsDiv.appendChild(banBtn);
           actionsDiv.appendChild(chatBanBtn);
         }
@@ -12459,9 +12843,15 @@ function bindUI() {
 // Push-to-Talk artık kişisel bir kullanıcı ayarı (ayarlar modalı) — oda
 // başlarken VEYA oda içindeyken ayar değiştirildiğinde bu fonksiyon çağrılır.
 function applyPttMode(enabled) {
+  const wasPtt = !!state.pttMode;
   state.pttMode = enabled;
   const pttBtn = document.getElementById('ptt');
   if (enabled) {
+    // Bas-Konuş açılınca mikrofon tuşa basılana dek KAPALI olmalı. Eskiden
+    // yalnızca tuş kaydediliyordu; ilk bas-bırak'a kadar mikrofon açık kalıyor,
+    // herkes kullanıcıyı duyuyordu.
+    if (!wasPtt) state.prePttMic = state.selfMicOn !== false;
+    if (!state.pttActive) setMicEnabled(false);
     // Tuş artık Ayarlar → Kısayollar panelinden değiştirilebilir; varsayılan Space.
     window.electronAPI.registerPTT(window.getPttAccelerator ? window.getPttAccelerator() : 'Space',
       window.getPttHookBinding ? window.getPttHookBinding() : null);
@@ -12475,6 +12865,20 @@ function applyPttMode(enabled) {
         // yuttuğu için orada eski davranış (her durumda konuş) korunur.
         if (info && info.source === 'hook' && document.hasFocus()
             && window.isShortcutTypingTarget && window.isShortcutTypingTarget(document.activeElement)) return;
+        if (state.deafened) return; // sağırken konuşma gönderilmez
+        // globalShortcut yedeği (uiohook yok): yalnızca basış gelir, bırakış
+        // gelmez. TeamSync arka plandayken (oyun) ilk basış mikrofonu oturum
+        // boyunca açık bırakıyordu. Her basışta (otomatik tekrarlar dahil)
+        // yenilenen bir zamanlayıcı, tuş bırakılınca mikrofonu kapatır.
+        if (!info || info.source !== 'hook') {
+          clearTimeout(state.pttFallbackTimer);
+          state.pttFallbackTimer = setTimeout(() => {
+            if (!state.pttMode || !state.pttActive) return;
+            state.pttActive = false;
+            document.getElementById('ptt').classList.remove('active');
+            setMicEnabled(false);
+          }, 1100);
+        }
         if (state.pttActive) return; // basılı tutarken gelen tekrarlar
         state.pttActive = true;
         document.getElementById('ptt').classList.add('active');
@@ -12501,7 +12905,12 @@ function applyPttMode(enabled) {
     window.electronAPI.unregisterPTT();
     if (pttBtn) { pttBtn.classList.add('hidden'); pttBtn.classList.remove('active'); }
     state.pttActive = false;
-    if (state.micEnabled === false && !state.deafened) setMicEnabled(true);
+    // Yalnızca Bas-Konuş'tan ÇIKARKEN mikrofonu aç. Eskiden Ayarlar'da her
+    // "Kaydet" (Bas-Konuş zaten kapalıyken) kendini susturmuş kullanıcının
+    // mikrofonunu açıyordu.
+    // Bas-Konuş'tan önce kendini susturmuşsa susturulmuş kalır.
+    clearTimeout(state.pttFallbackTimer);
+    if (wasPtt && state.micEnabled === false && !state.deafened && state.prePttMic !== false) setMicEnabled(true);
   }
 }
 
@@ -12545,7 +12954,10 @@ async function showShareModal() {
   const wrap = document.getElementById('sources');
   const showPreviews = localStorage.getItem(USER_STREAM_PREVIEWS_KEY) !== '0';
   const shareAudio = document.getElementById('share-audio');
-  if (shareAudio) shareAudio.checked = localStorage.getItem(USER_SHARE_SYSTEM_AUDIO_KEY) !== '0';
+  // Varsayılan KAPALI: Windows'ta sistem sesi (loopback) TeamSync'in çaldığı
+  // diğer katılımcıların seslerini de yakalar; açıkken herkes kendi sesini ekran
+  // sesi kanalından yankı olarak duyuyordu. Kullanıcı bilerek açabilir.
+  if (shareAudio) shareAudio.checked = localStorage.getItem(USER_SHARE_SYSTEM_AUDIO_KEY) === '1';
   wrap.innerHTML = '';
   sources.forEach(s => {
     const div = document.createElement('div');
@@ -12563,6 +12975,17 @@ async function showShareModal() {
 }
 
 async function startScreenShare(sourceId) {
+  // Paylaşım başlarken (getDisplayMedia bekleniyor) ikinci bir başlatma
+  // isteği yok sayılır: eskiden ikinci akış screenStream'i eziyor, ilki hiç
+  // durdurulmuyordu (yakalama göstergesi açık kalıyor, öksüz akış bitince
+  // yeni paylaşımı da kesiyordu).
+  if (state.shareStarting) return;
+  const shareRoom = state.room;
+  state.shareStarting = true;
+  if (state.screenStream) {
+    try { state.screenStream.getTracks().forEach(t => { t.onended = null; t.stop(); }); } catch (e) {}
+    state.screenStream = null;
+  }
   try {
     const consts = getVideoConstraints();
     const shareAudio = document.getElementById('share-audio').checked;
@@ -12572,13 +12995,23 @@ async function startScreenShare(sourceId) {
       window.electronAPI.setScreenShareSource(sourceId);
     }
     state.screenStream = await navigator.mediaDevices.getDisplayMedia({
-      audio: shareAudio,
+      // restrictOwnAudio: destekleyen Chromium'larda bu sayfanın kendi çaldığı
+      // sesi (katılımcı sesleri) yakalamadan çıkarır → yankıyı önler.
+      // Desteklemeyen sürüm bilinmeyen kısıtı yok sayar.
+      audio: shareAudio ? { restrictOwnAudio: true } : false,
       video: {
         width: consts.width,
         height: consts.height,
         frameRate: { ideal: frameRate, max: frameRate }
       }
     });
+    // getDisplayMedia beklenirken odadan çıkıldıysa yakalamayı hemen bırak:
+    // yoksa oda dışında "paylaşılıyor" kalıyor, sonraki odada herkese gidiyordu.
+    if (!state.room || state.room !== shareRoom) {
+      state.screenStream.getTracks().forEach(t => t.stop());
+      state.screenStream = null;
+      return;
+    }
     const track = state.screenStream.getVideoTracks()[0];
     // Kullanıcı paylaşım penceresinde sesi paylaşmamayı seçmiş olabilir —
     // o zaman hiç ses track'i gelmez ve bu adım sessizce atlanır.
@@ -12603,9 +13036,13 @@ async function startScreenShare(sourceId) {
     // Paylaşan kendi sistem sesini zaten hoparlöründen duyar; attachVideo
     // muted:true olduğu için burada YEREL OLARAK TEKRAR ÇALINMAZ (yankı olmaz).
     addVideoCard('self', `${state.myName} (${t('common.you')})`, attachVideo(state.screenStream), true);
-    track.onended = () => stopScreenShare();
+    const ownStream = state.screenStream;
+    // Yalnızca HÂLÂ etkin olan paylaşımın bitişi paylaşımı durdurur.
+    track.onended = () => { if (state.screenStream === ownStream) stopScreenShare(); };
   } catch (err) {
     alert('Ekran paylaşım hatası: ' + err.message);
+  } finally {
+    state.shareStarting = false;
   }
 }
 
@@ -13337,6 +13774,16 @@ function acceptServerInvite(invite) {
   if (joinIdInput && btnJoin) {
     joinIdInput.value = invite.roomId;
     if (joinPwInput) joinPwInput.value = invite.password || '';
+    // Başka bir katılma hâlâ bekliyorsa (15 sn'lik bekleme) Katıl düğmesi
+    // kilitliydi: click() hiçbir şey yapmıyor, kabul edilen arama boşa gidiyor,
+    // "Katılınıyor" penceresi de ekranda kalıyordu. Bekleyen işlemi bitir.
+    if (btnJoin.disabled) {
+      if (activeRoomOperation) { activeRoomOperation.cancelled = true; finishRoomOperation(activeRoomOperation); }
+      if (state.joinTimeout) { clearTimeout(state.joinTimeout); state.joinTimeout = null; }
+      state.isJoining = false;
+      btnJoin.disabled = false;
+      btnJoin.textContent = t('common.join');
+    }
     btnJoin.click();
   }
 }
@@ -13488,6 +13935,9 @@ function disconnectApp() {
     try { window.leaveActiveLobby(); } catch (e) { console.warn('[leave] lobi kapatılamadı', e); }
   }
   state.lobbies = [];
+  // Odadan alınan TURN listesi o odaya aittir; sonraki odaya taşınmasın.
+  state.sharedTurn = null;
+  state.sharedTurnSerialized = null;
   state.activeLobbyId = null;
   state.isLobbyHost = false;
   state.spectating = false;
@@ -13580,6 +14030,29 @@ function disconnectApp() {
   state.bannedIds = new Set();
   // Sunucudan çıkınca susturma da kalkar (odaya özel).
   state.serverMuted = false;
+  // Mikrofon durumu bir sonraki odaya taşınmasın: Bas-Konuş'un tuşlar arası
+  // "kapalı"sı ve kurucu susturması kullanıcının kendi tercihi değildir.
+  // Eskiden sonraki odaya istemeden susturulmuş giriliyor, uygulama yeniden
+  // açılınca da bu durum "kendini susturdu" diye kaydediliyordu.
+  if (state.pttMode) {
+    state.selfMicOn = state.prePttMic !== false;
+    // Bas-Konuş kısayolu oda dışında kayıtlı kalmasın (yedek yolda Space
+    // sistem genelinde yutuluyordu); sonraki odada startApp yeniden kurar.
+    state.pttMode = false;
+    try { window.electronAPI && window.electronAPI.unregisterPTT && window.electronAPI.unregisterPTT(); } catch (e) {}
+    const pttBtnEl = document.getElementById('ptt');
+    if (pttBtnEl) { pttBtnEl.classList.add('hidden'); pttBtnEl.classList.remove('active'); }
+  }
+  state.pttActive = false;
+  clearTimeout(state.pttFallbackTimer);
+  // Sağırken mikrofon kapalı kalmalı; sağırlık kalkınca kendi tercihine dönülür.
+  if (state.deafened) {
+    state.preDeafenMic = state.selfMicOn !== false;
+    state.selfMicOn = false;
+  }
+  state.micEnabled = state.selfMicOn !== false && !state.deafened;
+  // Düğme gerçek durumu göstersin (eskiden 'off' sınıfı eski odadan kalıyordu).
+  document.getElementById('mic')?.classList.toggle('off', !state.micEnabled);
   state.founderId = null;
   state.isRoomFounder = false;
   state.founderTerm = 0;
@@ -15601,7 +16074,7 @@ function matchesPttReleaseKey(event) {
 // (state.pttMode false) hiçbir şey yapılmaz; açılınca applyPttMode kaydeder.
 function applyPttShortcut() {
   try {
-    if (typeof state === 'undefined' || !state || !state.pttMode) return;
+    if (typeof state === 'undefined' || !state || !state.pttMode || !state.room) return;
     if (!window.electronAPI?.registerPTT) return;
     window.electronAPI.registerPTT(getPttAccelerator(), getPttHookBinding());
   } catch (e) {

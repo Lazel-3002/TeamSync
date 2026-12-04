@@ -894,3 +894,19 @@ body.shell-active.qc-open .login-status-footer { display: none; }
   .view-header { padding: 0 8px; gap: 8px; }
   .vh-title span { display: none; }
 }
+
+/* ---- Benzersiz kullanıcı adı + takma ad (ilk giriş adımı) ---- */
+.uname-step .uname-title { margin: 0 0 14px; font-size: 18px; text-align: center; }
+.uname-step .uname-field { position: relative; }
+.uname-step .uname-at {
+  position: absolute; left: 12px; top: 50%; transform: translateY(-50%);
+  color: var(--txt-mut); pointer-events: none; font-weight: 600;
+}
+.login-card .uname-step .uname-field input[type=text] { padding-left: 28px; }
+.uname-step .uname-hint { display: block; margin: -4px 0 12px; font-size: 11.5px; color: var(--txt-mut); line-height: 1.4; }
+.uname-step .uname-status { display: block; min-height: 16px; margin: -4px 0 6px; font-size: 12px; color: var(--txt-mut); }
+.uname-step .uname-status.is-ok { color: var(--ok); }
+.uname-step .uname-status.is-bad { color: var(--danger); }
+.uname-step button:disabled { opacity: .6; cursor: progress; }
+.menu-handle { font-size: 12px; color: var(--txt-mut); margin-top: 2px; user-select: text; }
+.friend-username { margin-left: 6px; font-size: 11.5px; color: var(--txt-mut); font-weight: 400; }

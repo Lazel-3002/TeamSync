@@ -36,9 +36,11 @@
     return true;
   }
 
-  function stopRing() {
-    if (typeof window.stopRingLoop === 'function') window.stopRingLoop();
+  // Her zil kendi jetonuyla durdurulur (bkz. renderer startRingLoop).
+  function stopRing(token) {
+    if (typeof window.stopRingLoop === 'function') window.stopRingLoop(token);
   }
+  const outRing = () => (outgoing ? outgoing.ringToken : undefined);
 
   function inviteFids(fids, meta) {
     const st = window.state;
@@ -102,7 +104,7 @@
     const ok = await startRoom(roomId, pw, title);
     if (!ok || window.state.room !== roomId) { outgoing = null; document.dispatchEvent(new CustomEvent('ts:direct-call')); return false; }
     inviteFids(fids, { kind, cid, title });
-    if (typeof window.startRingLoop === 'function') window.startRingLoop('ringback', RING_MS);
+    if (typeof window.startRingLoop === 'function') outgoing.ringToken = window.startRingLoop('ringback', RING_MS);
     outgoing.timer = setTimeout(() => noAnswer(cid), RING_MS);
     return true;
   }
@@ -128,7 +130,7 @@
       inviteFids(invitees, { kind: 'meeting', cid, title: name });
       outgoing.timer = setTimeout(() => {
         // Toplantıda kimse gelmese de oda kapanmaz; yalnızca "Aranıyor…" biter.
-        if (outgoing && outgoing.cid === cid && !outgoing.answered) { outgoing.answered = true; stopRing(); document.dispatchEvent(new CustomEvent('ts:direct-call')); }
+        if (outgoing && outgoing.cid === cid && !outgoing.answered) { outgoing.answered = true; stopRing(outRing()); document.dispatchEvent(new CustomEvent('ts:direct-call')); }
       }, RING_MS);
       document.dispatchEvent(new CustomEvent('ts:direct-call'));
     }
@@ -148,13 +150,21 @@
     if (!outgoing || outgoing.answered) return;
     outgoing.answered = true;
     clearTimeout(outgoing.timer);
-    stopRing();
+    stopRing(outRing());
+    // Birebir aramada aynı hesabın öteki cihazları hâlâ çalıyordu (35 sn):
+    // cevaplanınca onların zilini sustur.
+    const target = outgoing.fids.length === 1 ? outgoing.fids[0] : null;
+    let targetJoined = false;
+    if (target && window.state.peers) window.state.peers.forEach(p => { if (p && p.friendId === target) targetJoined = true; });
+    if (outgoing.kind !== 'meeting' && targetJoined) {
+      publishTo(target, { type: 'call_cancel', fromId: me(), cid: outgoing.cid });
+    }
     document.dispatchEvent(new CustomEvent('ts:direct-call'));
   }
 
   function noAnswer(cid) {
     if (!outgoing || outgoing.cid !== cid || outgoing.answered) return;
-    stopRing();
+    stopRing(outRing());
     const names = outgoing.fids.map(fid => (friend(fid) || {}).name || fid).join(', ');
     outgoing.fids.forEach(fid => publishTo(fid, { type: 'call_cancel', fromId: me(), cid }));
     outgoing = null;
@@ -165,8 +175,10 @@
 
   // Arama bitti (biz ayrıldık): cevap gelmeden ayrıldıysak karşı tarafın zilini sustur.
   function onCallEnded() {
-    stopRing();
+    // Yalnızca kendi giden aramamızın zili: aramada iken gelen başka bir
+    // aramanın zili (kartı hâlâ açık) susmasın.
     if (!outgoing) return;
+    stopRing(outgoing.ringToken);
     clearTimeout(outgoing.timer);
     if (!outgoing.answered) outgoing.fids.forEach(fid => publishTo(fid, { type: 'call_cancel', fromId: me(), cid: outgoing.cid }));
     outgoing = null;
@@ -178,6 +190,25 @@
   function onIncoming(data) {
     if (!data || !data.id || !friend(data.id)) return false;
     if (window.state.room && window.state.room === data.roomId) return true;
+    // İkisi aynı anda birbirini aradı: ikisi de kendi odasında çalarken öbürünün
+    // kartını kabul ederse ikisi de terk edilmiş odalara geçip yalnız kalıyordu.
+    // Kural: kimliği küçük olan, karşının aramasına kendiliğinden katılır;
+    // büyük olan gelen aramayı yok sayar (karşı taraf ona katılacak).
+    if (data.call === 'direct' && outgoing && !outgoing.answered && outgoing.kind !== 'meeting'
+        && outgoing.fids.length === 1 && outgoing.fids[0] === data.id && typeof data.roomId === 'string') {
+      if (String(me()) < String(data.id)) {
+        const mine = outgoing;
+        clearTimeout(mine.timer);
+        stopRing(mine.ringToken);
+        publishTo(data.id, { type: 'call_cancel', fromId: me(), cid: mine.cid });
+        outgoing = null;
+        document.dispatchEvent(new CustomEvent('ts:direct-call'));
+        if (typeof window.acceptServerInvite === 'function') {
+          window.acceptServerInvite({ id: data.id, name: data.name, roomId: data.roomId, password: data.password });
+        }
+      }
+      return true;
+    }
     dismissIncoming();
     const f = friend(data.id);
     const name = (typeof window.getNickname === 'function' && window.getNickname(data.id)) || f.name || data.name || data.id;
@@ -201,7 +232,7 @@
     incoming = { cid: data.cid, fromId: data.id, name, invite, el, kind: data.call, title: data.title || '' };
     incoming.timer = setTimeout(() => missed(data.cid), RING_MS);
     const dnd = window.TSStatus && window.TSStatus.effective && window.TSStatus.effective() === 'dnd';
-    if (!dnd && typeof window.startRingLoop === 'function') window.startRingLoop('ring', RING_MS);
+    if (!dnd && typeof window.startRingLoop === 'function') incoming.ringToken = window.startRingLoop('ring', RING_MS);
     if (typeof window.notify === 'function') { try { window.notify(tr('call.incomingFrom', { name }), sub); } catch (e) {} }
     el.addEventListener('click', e => {
       const b = e.target.closest('[data-dc]');
@@ -215,7 +246,8 @@
   function dismissIncoming() {
     if (!incoming) return;
     clearTimeout(incoming.timer);
-    stopRing();
+    // Jetonsuz kart (zil çalmadı, örn. Rahatsız Etmeyin) başka bir zili susturmasın.
+    if (incoming.ringToken !== undefined) stopRing(incoming.ringToken);
     const el = incoming.el;
     el.classList.remove('show');
     setTimeout(() => el.remove(), 200);
@@ -241,6 +273,9 @@
         title: inc.title || '', target: { fid: inc.fromId, name: inc.name }
       });
     }
+    // Arayana "kabul edildi" bildir: katılmak birkaç saniye sürer (mikrofon,
+    // MQTT); bu arada arayanın 35 sn'lik zaman aşımı dolup odayı kapatmasın.
+    if (inc.kind !== 'meeting') publishTo(inc.fromId, { type: 'call_accept', fromId: me(), cid: inc.cid });
     if (typeof window.acceptServerInvite === 'function') window.acceptServerInvite(inc.invite);
   }
 
@@ -248,7 +283,11 @@
     if (!incoming) return;
     const inc = incoming;
     dismissIncoming();
-    publishTo(inc.fromId, { type: 'call_decline', fromId: me(), cid: inc.cid });
+    const msg = { type: 'call_decline', fromId: me(), cid: inc.cid };
+    publishTo(inc.fromId, msg);
+    // Tek MQTT iletisi kaybolursa arayan 35 sn boşuna çalıyordu: bir kez daha
+    // gönder. Arayan ikinciyi yok sayar (cid eşleşmez / arama zaten kapandı).
+    setTimeout(() => publishTo(inc.fromId, msg), 1500);
     logIncoming(inc, 'declined');
   }
 
@@ -262,18 +301,27 @@
   // call_decline / call_cancel (renderer.js kişisel olay kanalından)
   function onEvent(data) {
     if (!data || !data.fromId) return;
-    if (data.type === 'call_end') { onRemoteEnd({ roomId: data.roomId, fromId: data.fromId }); return; }
+    // pid: kapatan cihazın oda kimliği — aynı hesabın öteki cihazı aramada kalır.
+    if (data.type === 'call_end') { onRemoteEnd({ roomId: data.roomId, fromId: data.fromId, peerId: typeof data.pid === 'string' ? data.pid : undefined }); return; }
+    if (data.type === 'call_accept' && outgoing && outgoing.cid === data.cid && outgoing.fids.includes(data.fromId) && !outgoing.answered) {
+      // Karşı taraf kabul etti, katılıyor: zaman aşımını 20 sn uzat.
+      const cid = outgoing.cid;
+      clearTimeout(outgoing.timer);
+      outgoing.timer = setTimeout(() => noAnswer(cid), Math.max(20000, RING_MS - (Date.now() - outgoing.startedAt)));
+      return;
+    }
     if (data.type === 'call_cancel' && incoming && incoming.cid === data.cid && incoming.fromId === data.fromId) {
       missed(data.cid);
       return;
     }
-    if (data.type === 'call_decline' && outgoing && outgoing.cid === data.cid && outgoing.fids.includes(data.fromId)) {
+    // Cevaplanmış aramada (aynı hesabın) öteki cihazın reddi "reddetti" demesin.
+    if (data.type === 'call_decline' && outgoing && outgoing.cid === data.cid && outgoing.fids.includes(data.fromId) && !outgoing.answered) {
       const name = (friend(data.fromId) || {}).name || data.fromId;
       outgoing.fids = outgoing.fids.filter(fid => fid !== data.fromId);
       window.showToast(tr('call.declined', { name }), 'warn');
       if (!outgoing.fids.length && !outgoing.answered) {
         clearTimeout(outgoing.timer);
-        stopRing();
+        stopRing(outRing());
         outgoing = null;
         if (window.state.room && window.state.peers.size === 0 && typeof window.disconnectApp === 'function') window.disconnectApp();
       }
@@ -303,7 +351,11 @@
     let n = 0;
     if (st.peers) st.peers.forEach(p => {
       const ice = p && p.pc ? p.pc.iceConnectionState : null;
-      const dead = ice === 'failed' || ice === 'closed' || (ice === 'disconnected' && p.lastSeen && now - p.lastSeen > 6000);
+      // ICE 'failed'/'disconnected' hemen ölüm değildir: oda kodu ICE yeniden
+      // başlatma ve TURN'e geçişle 5–40 sn içinde toparlar. Eskiden ilk ICE
+      // hatasından ~4 sn sonra arama kapanıyordu (kısa Wi-Fi kopması, mobil veri).
+      // Normal kapatma zaten call_end ile anında gelir.
+      const dead = ice === 'closed' || ((ice === 'failed' || ice === 'disconnected') && p.lastSeen && now - p.lastSeen > 30000);
       if (!dead) n++;
     });
     if (n > 0) { directSeenPeer = true; directEmptySince = 0; return; }
@@ -328,7 +380,7 @@
     try { if (typeof window.broadcast === 'function') window.broadcast({ type: 'call_end', roomId }); } catch (e) { /* kanal kapanıyor olabilir */ }
     const fids = new Set();
     st.peers.forEach(p => { if (p && p.friendId && p.friendId !== me()) fids.add(p.friendId); });
-    fids.forEach(fid => publishTo(fid, { type: 'call_end', fromId: me(), roomId }));
+    fids.forEach(fid => publishTo(fid, { type: 'call_end', fromId: me(), roomId, pid: st.myId }));
   }
 
   // Karşı taraf kapattı: odada ondan başka canlı eş yoksa hemen bitir.
@@ -337,7 +389,9 @@
     if (!st || !st.room || st.room !== roomId || !String(st.room).startsWith('dc-')) return;
     let others = 0;
     if (st.peers) st.peers.forEach((p, id) => {
-      if (id === peerId || (fromId && p && p.friendId === fromId)) return;
+      // Veri kanalından gelen call_end yalnızca o eşi düşer; aynı hesabın öteki
+      // cihazı aramada kalabilir. Kişisel kanaldan (peerId yok) gelirse hesap.
+      if (id === peerId || (!peerId && fromId && p && p.friendId === fromId)) return;
       const ice = p && p.pc ? p.pc.iceConnectionState : null;
       if (ice !== 'failed' && ice !== 'closed') others++;
     });

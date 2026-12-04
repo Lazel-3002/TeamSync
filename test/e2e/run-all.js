@@ -52,7 +52,18 @@ function runIsolatedTest(file) {
   });
 }
 
+// Önceki bir koşu dışarıdan öldürüldüyse (zaman aşımı, bellek baskısı) test
+// Electron örnekleri öksüz kalıp GB'larca bellek tutuyordu. Başlarken yalnızca
+// test kullanıcı-veri klasörüyle (kanka-e2e-*) açılmış olanları kapat.
+function killStaleTestElectrons() {
+  if (process.platform !== 'win32') return;
+  const { spawnSync } = require('child_process');
+  const ps = "Get-CimInstance Win32_Process -Filter \"Name='electron.exe'\" | Where-Object { $_.CommandLine -match 'kanka-e2e-' } | ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop } catch {} }";
+  try { spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true, stdio: 'ignore', timeout: 30000 }); } catch (e) {}
+}
+
 async function main() {
+  killStaleTestElectrons();
   const dir = __dirname;
   const filter = process.env.E2E_TEST_FILTER;
   const files = fs.readdirSync(dir)

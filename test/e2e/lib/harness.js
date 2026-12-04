@@ -9,13 +9,15 @@ const os = require('os');
 const APP_DIR = path.join(__dirname, '..', '..', '..');
 const ELECTRON_BIN = require('electron');
 
-function launch(port, userDataDir) {
+function launch(port, userDataDir, extraArgs = []) {
   const args = [
     APP_DIR,
     `--remote-debugging-port=${port}`,
     '--use-fake-device-for-media-stream',
     '--use-fake-ui-for-media-stream',
     `--user-data-dir=${userDataDir}`,
+    // ör. --use-file-for-fake-audio-capture=<wav>: sahte mikrofon bu dosyayı çalar
+    ...extraArgs,
   ];
   // TEAMSYNC_E2E_OFFLINE: gerçek Supabase projesinde test hesabı açılmasın
   // (bkz. main.js get-env). Bir test gerçek girişe ihtiyaç duyarsa
@@ -93,9 +95,9 @@ async function setValueWhenReady(client, elemId, value, timeoutMs = 10000) {
 
 // Launches one Electron instance in a fresh profile and drives it through
 // the name step, as a brand-new (never-logged-in) user would experience it.
-async function spawnPeer({ port, name }) {
+async function spawnPeer({ port, name, extraArgs = [] }) {
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kanka-e2e-'));
-  const proc = launch(port, userDataDir);
+  const proc = launch(port, userDataDir, extraArgs);
   const page = await getPageTarget(port);
   const client = cdp(page.webSocketDebuggerUrl);
   await client.ready;
@@ -113,6 +115,11 @@ async function spawnPeer({ port, name }) {
 }
 
 function cleanupPeer(peer) {
+  // Windows'ta yalnızca ana süreci öldürmek GPU/renderer alt süreçlerini
+  // bazen arkada bırakıyordu: ağacın tamamını kapat.
+  if (process.platform === 'win32' && peer.proc && peer.proc.pid) {
+    try { require('child_process').spawnSync('taskkill', ['/pid', String(peer.proc.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' }); } catch (e) {}
+  }
   try { peer.proc.kill(); } catch (e) {}
   try { fs.rmSync(peer.userDataDir, { recursive: true, force: true }); } catch (e) {}
 }

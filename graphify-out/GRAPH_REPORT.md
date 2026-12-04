@@ -1,16 +1,16 @@
-# Graph Report - TeamSync  (2026-11-22)
+# Graph Report - TeamSync  (2026-12-04)
 
 ## Corpus Check
-- 169 files · ~755,938 words
+- 179 files · ~776,914 words
 - Verdict: corpus is large enough that graph structure adds value.
 
 ## Summary
-- 2752 nodes · 6572 edges · 125 communities (109 shown, 16 thin omitted)
-- Extraction: 97% EXTRACTED · 3% INFERRED · 0% AMBIGUOUS · INFERRED: 211 edges (avg confidence: 0.62)
+- 2934 nodes · 7044 edges · 131 communities (115 shown, 16 thin omitted)
+- Extraction: 96% EXTRACTED · 4% INFERRED · 0% AMBIGUOUS · INFERRED: 285 edges (avg confidence: 0.65)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `12d16dda`
+- Built from commit: `f6bb2ba9`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -128,30 +128,36 @@
 - vite.config.js
 - ExampleUnitTest.java
 - gradlew
+- i
+- rnnoise-noise-suppression.js
+- mute-deafen.test.js
+- room-qr.js
+- focus-minimize-responsive.test.js
+- friend-list-responsive.test.js
 
 ## God Nodes (most connected - your core abstractions)
-1. `evalJS()` - 84 edges
-2. `t()` - 79 edges
+1. `evalJS()` - 96 edges
+2. `t()` - 82 edges
 3. `handleDataMessage()` - 54 edges
-4. `spawnPeer()` - 49 edges
-5. `waitFor()` - 46 edges
-6. `bindUI()` - 45 edges
-7. `showToast()` - 44 edges
-8. `cleanupPeer()` - 43 edges
+4. `waitFor()` - 54 edges
+5. `spawnPeer()` - 54 edges
+6. `cleanupPeer()` - 48 edges
+7. `bindUI()` - 46 edges
+8. `showToast()` - 44 edges
 9. `render()` - 37 edges
 10. `bindUI()` - 30 edges
 
 ## Surprising Connections (you probably didn't know these)
-- `renderLanguageOptions()` --indirect_call--> `mark()`  [INFERRED]
-  renderer.js → js/teams/shell-teams.js
+- `K()` --indirect_call--> `n()`  [INFERRED]
+  test/e2e/server-state.test.js → docs/app/assets/index-xwvY0nsP.js
+- `assertNoLeak()` --indirect_call--> `s()`  [INFERRED]
+  test/e2e/message-backup.test.js → docs/app/assets/index-xwvY0nsP.js
 - `updateProfile()` --semantically_similar_to--> `Shared Browser Card (#sb-card, webview)`  [INFERRED] [semantically similar]
   electron/cursor-overlay.html → index.html
-- `renderShortcutSettings()` --indirect_call--> `note()`  [INFERRED]
-  renderer.js → js/call-sounds.js
-- `dragify()` --indirect_call--> `ev()`  [INFERRED]
-  js/color-picker.js → test/e2e/server-state.test.js
-- `createPeerConnection()` --indirect_call--> `track()`  [INFERRED]
-  renderer.js → js/dm-extras.js
+- `_ts()` --indirect_call--> `n()`  [INFERRED]
+  diagnostics.js → docs/app/assets/index-xwvY0nsP.js
+- `libraryPathsFromVdf()` --indirect_call--> `n()`  [INFERRED]
+  electron/activity-parsers.js → docs/app/assets/index-xwvY0nsP.js
 
 ## Import Cycles
 - None detected.
@@ -162,11 +168,11 @@
 - **Create-Room premium options (RNNoise, SFW AI, Game Mode, Relay, Bitrate) configured together at room creation** — index_step_create_form, index_rnnoise_toggle_option, index_sfw_toggle_option, index_game_mode_toggle_option, index_relay_toggle_option, index_bitrate_select [EXTRACTED 0.90]
 - **TeamSync release pipeline: version bump in index/docs marketing pages triggers GitHub Actions build published to GitHub Releases** — github_workflows_release_release_workflow, docs_index_github_releases_link, index_teamsync_login_flow [INFERRED 0.65]
 
-## Communities (125 total, 16 thin omitted)
+## Communities (131 total, 16 thin omitted)
 
 ### Community 0 - "UNO Card Game"
 Cohesion: 0.11
-Nodes (58): handleUnoMessage(), initUno(), UNO_COLORS, UNO_GLYPH, unoActorEl(), unoAddBot(), unoBecomeHost(), unoBlockEffect() (+50 more)
+Nodes (59): handleUnoMessage(), initUno(), UNO_COLORS, UNO_GLYPH, unoActorEl(), unoAddBot(), unoBecomeHost(), unoBlockEffect() (+51 more)
 
 ### Community 1 - "App Shell & Pokedex Data"
 Cohesion: 0.08
@@ -174,11 +180,11 @@ Nodes (39): App(), Chat(), Dashboard(), accountItemStyle, cardStyle, containerSt
 
 ### Community 2 - "Chat & Renderer Utilities"
 Cohesion: 0.02
-Nodes (117): ACTIVITY_CARD_IDS, ACTIVITY_COVER_LOCALES, appendFileMsg(), AUDIO_CHANNEL_FIELDS, badWordsList, broadcastFounderClaim(), BUILT_IN_THEME_PRESETS, censorProfaneText() (+109 more)
+Nodes (118): ACTIVITY_CARD_IDS, ACTIVITY_COVER_LOCALES, appendFileMsg(), AUDIO_CHANNEL_FIELDS, badWordsList, broadcastFounderClaim(), BUILT_IN_THEME_PRESETS, censorProfaneText() (+110 more)
 
 ### Community 3 - "Electron Main Process"
 Cohesion: 0.04
-Nodes (32): accountIdentityFile, { app, BrowserWindow, ipcMain, desktopCapturer, globalShortcut, Menu, Notification, powerMonitor, powerSaveBlocker, screen, shell, Tray, nativeImage, safeStorage }, backupKeysFile, baseUserData, boundedString(), codeRotationFile, deepLink, deviceIdentityFile (+24 more)
+Nodes (34): accountIdentityFile, { app, BrowserWindow, ipcMain, desktopCapturer, globalShortcut, Menu, Notification, powerMonitor, powerSaveBlocker, screen, shell, Tray, nativeImage, safeStorage }, backupKeysFile, baseUserData, boundedString(), codeRotationFile, deepLink, deviceIdentityFile (+26 more)
 
 ### Community 4 - "Pokemon Assets & Landing Docs"
 Cohesion: 0.07
@@ -186,31 +192,31 @@ Nodes (32): Download CTA Section, Features Section (P2P, Device ID, Screen Share
 
 ### Community 5 - "Audio Bitrate & Mic Controls"
 Cohesion: 0.15
-Nodes (24): apply(), basePerms(), canManageRole(), channelName(), channelPerms(), checkMessage(), cleanOverrides(), createState() (+16 more)
+Nodes (25): apply(), basePerms(), canManageRole(), channelName(), channelPerms(), checkMessage(), cleanOverrides(), createState() (+17 more)
 
 ### Community 6 - "User List & Avatars"
 Cohesion: 0.15
 Nodes (10): catalogDir, EXPECTED_LOCALES, fs, path, renderer, report, requiredLegacy, requiredStructured (+2 more)
 
 ### Community 7 - "Electron Builder Config"
-Cohesion: 0.11
-Nodes (39): applyPttMode(), applyPttShortcut(), beginShortcutRebind(), cancelShortcutRebind(), getPttAccelerator(), getPttHookBinding(), getShortcutBinding(), getShortcutsMasterEnabled() (+31 more)
+Cohesion: 0.08
+Nodes (54): applyPttMode(), applyPttShortcut(), beginShortcutRebind(), cancelShortcutRebind(), copySettingsText(), formatUserDateTime(), getNickname(), getPttAccelerator() (+46 more)
 
 ### Community 8 - "Sidebar UI Components"
 Cohesion: 0.10
 Nodes (19): actionSectionStyle, avatarStyle, badgeStyle, baseActionBtn, btnCreateStyle, btnJoinStyle, emptyTextStyle, friendAvatarPlaceholder (+11 more)
 
 ### Community 9 - "WebRTC ICE & TURN"
-Cohesion: 0.09
-Nodes (59): applyMicrophoneVolume(), applyMotionFx(), applyRoomNoiseSuppression(), applySimpleUi(), applySpeakerToAll(), applySpeakerVolume(), applyUserLanguage(), clearFocusInlineLayout() (+51 more)
+Cohesion: 0.06
+Nodes (90): mark(), APP_THEMES, applyCustomThemeColors(), applyMicrophoneVolume(), applyMotionFx(), applyPaletteToEditor(), applyRoomNoiseSuppression(), applySimpleUi() (+82 more)
 
 ### Community 10 - "E2E Test: MQTT/First Run"
 Cohesion: 0.12
 Nodes (30): allPlayersVoted(), apply(), bindCloseButton(), calculateRoundScores(), challengeEntries(), closeAllCards(), closeNameCity(), createMultiBrokerClient() (+22 more)
 
 ### Community 11 - "E2E Test Harness"
-Cohesion: 0.10
-Nodes (26): assert, audioState(), setPersonalToggle(), {
+Cohesion: 0.07
+Nodes (38): assert, audioState(), setPersonalToggle(), {
   spawnPeer,
   cleanupPeer,
   createRoom,
@@ -218,11 +224,11 @@ Nodes (26): assert, audioState(), setPersonalToggle(), {
   waitForPeerConnected,
   evalJS,
   waitFor,
-}, { spawnPeer, cleanupPeer, waitFor, evalJS, createRoom }, clickWhenReady(), createRoom(), ELECTRON_BIN (+18 more)
+}, assert, { spawnPeer, cleanupPeer, evalJS, waitFor, waitForShell, makeFriends, waitForPeerConnected }, { spawnPeer, cleanupPeer, waitFor, evalJS, createRoom }, clickWhenReady() (+30 more)
 
 ### Community 12 - "E2E Test: Scroll/Download"
-Cohesion: 0.15
-Nodes (16): fs, { launch, getPageTarget, cdp, evalJS, waitFor }, os, path, assert, fs, inspectButton(), { launch, getPageTarget, cdp, evalJS, waitFor } (+8 more)
+Cohesion: 0.13
+Nodes (18): fs, { launch, getPageTarget, cdp, evalJS, waitFor }, os, path, assert, fs, inspectButton(), { launch, getPageTarget, cdp, evalJS, waitFor } (+10 more)
 
 ### Community 13 - "Native Dependencies"
 Cohesion: 0.18
@@ -241,16 +247,16 @@ Cohesion: 0.07
 Nodes (59): actionButtons(), activityHtml(), answer(), bannerStyle(), bindCardActions(), cardHtml(), durationMenu(), editorDirty() (+51 more)
 
 ### Community 17 - "Pokemon Data Fetch Tool"
-Cohesion: 0.13
-Nodes (32): checkAvatar(), checkSession(), deleteDeviceAccount(), deviceLogin(), findSlotForSession(), getActiveSlot(), getDefaultAccount(), getDeviceAccounts() (+24 more)
+Cohesion: 0.10
+Nodes (38): checkSession(), checkUsernameSoon(), deleteDeviceAccount(), deviceLogin(), ensureUsernameThenLogin(), fetchMyUsername(), findSlotForSession(), getActiveSlot() (+30 more)
 
 ### Community 18 - "Build Tooling Dependencies"
 Cohesion: 0.08
 Nodes (25): acorn, concurrently, cross-env, crypto-js, electron, electron-builder, devDependencies, acorn (+17 more)
 
 ### Community 19 - "Chat Messaging & Invites"
-Cohesion: 0.09
-Nodes (39): adoptScreenAudioTransceiver(), applyAudioSdpParams(), applyIceEscalationPolicy(), applyScreenAudioQuality(), applySharedTurn(), applySpeakerTo(), attachPeerScreenAudio(), attachVideo() (+31 more)
+Cohesion: 0.08
+Nodes (45): s(), u(), adoptScreenAudioTransceiver(), applyAudioSdpParams(), applyIceEscalationPolicy(), applyScreenAudioQuality(), applySharedTurn(), applySpeakerTo() (+37 more)
 
 ### Community 20 - "Diagnostics Tool"
 Cohesion: 0.35
@@ -261,8 +267,8 @@ Cohesion: 0.29
 Nodes (6): catalogs, dir, fs, output, path, root
 
 ### Community 22 - "Yapay Denetleyici Tool"
-Cohesion: 0.30
-Nodes (4): { app }, fs, path, YapayDenetleyici
+Cohesion: 0.09
+Nodes (21): A(), addListener(), addWindowListener(), clearAllCookies(), clearCookies(), G(), ge(), hide() (+13 more)
 
 ### Community 23 - "censorProfaneText"
 Cohesion: 0.05
@@ -285,20 +291,20 @@ Cohesion: 0.17
 Nodes (12): scripts, build, build-full, build:react, dev:react, diag, diag:net, i18n:audit (+4 more)
 
 ### Community 28 - "dm-e2ee.js"
-Cohesion: 0.11
-Nodes (23): askKeys(), attach(), canEncryptTo(), dirKey(), enqueue(), hold(), kid(), legacyAllowed() (+15 more)
+Cohesion: 0.07
+Nodes (52): askKeys(), attach(), canEncryptTo(), dirKey(), enqueue(), hold(), kid(), legacyAllowed() (+44 more)
 
 ### Community 29 - "E2E Test: Quick Poll"
 Cohesion: 0.25
 Nodes (5): assert, fs, os, path, { spawnPeer, cleanupPeer, createRoom, evalJS, waitFor }
 
 ### Community 30 - "initCustomThemeEditor"
-Cohesion: 0.14
-Nodes (30): APP_THEMES, applyCustomThemeColors(), applyPaletteToEditor(), applyUserTheme(), createPaletteBadge(), createPaletteCard(), deleteSavedPalette(), getActiveTheme() (+22 more)
+Cohesion: 0.16
+Nodes (8): assert, fs, path, { spawnPeer, cleanupPeer, evalJS, waitFor }, fs, outDir, path, { spawnPeer, cleanupPeer, evalJS, waitForShell, createRoom }
 
 ### Community 31 - "E2E Test: Friend List"
 Cohesion: 0.06
-Nodes (90): activate(), adopt(), boxFor(), canView(), createInvite(), createServer(), deliverPrivate(), discover() (+82 more)
+Nodes (91): activate(), adopt(), boxFor(), canView(), createInvite(), createServer(), deliverPrivate(), discover() (+83 more)
 
 ### Community 32 - "appendChat"
 Cohesion: 0.19
@@ -321,20 +327,13 @@ Cohesion: 0.12
 Nodes (17): build, appId, directories, npmRebuild, nsis, productName, protocols, publish (+9 more)
 
 ### Community 38 - "HTML Patch Tool v1"
-Cohesion: 0.11
-Nodes (12): assert, {
+Cohesion: 0.22
+Nodes (6): assert, fs, inspectFocusLayout(), os, path, {
   spawnPeer,
   cleanupPeer,
+  createRoom,
   evalJS,
-  waitFor,
-  waitStableIdentity,
-}, assert, {
-  spawnPeer,
-  cleanupPeer,
-  evalJS,
-  waitFor,
-  waitStableIdentity,
-}, assert, clearToasts(), fs, groupTexts() (+4 more)
+}
 
 ### Community 39 - "color-picker.js"
 Cohesion: 0.09
@@ -349,12 +348,12 @@ Cohesion: 0.18
 Nodes (19): applyPeerLimiter(), applyPeerVolume(), AUDIO_CHANNELS, buildCardVolumeBox(), buildMenuVolumeBlock(), channelFields(), ensurePeerBoostChain(), getUserVolume() (+11 more)
 
 ### Community 42 - "E2E Test Runner"
-Cohesion: 0.33
-Nodes (6): fs, main(), path, runIsolatedTest(), { spawn }, TEST_TIMEOUT_MS
+Cohesion: 0.32
+Nodes (7): fs, killStaleTestElectrons(), main(), path, runIsolatedTest(), { spawn }, TEST_TIMEOUT_MS
 
 ### Community 43 - "harness.js"
-Cohesion: 0.08
-Nodes (18): assert, fs, os, path, { spawnPeer, cleanupPeer, evalJS, waitFor, waitForShell, makeFriends }, assert, { spawnPeer, cleanupPeer, evalJS, waitFor, waitForShell, makeFriends }, texts() (+10 more)
+Cohesion: 0.20
+Nodes (5): assert, fs, os, path, { spawnPeer, cleanupPeer, evalJS, waitFor, waitForShell, makeFriends }
 
 ### Community 44 - "ts-ui.js"
 Cohesion: 0.10
@@ -373,13 +372,8 @@ Cohesion: 0.08
 Nodes (59): adoptFriendAvatar(), applyOwnAvatar(), armTimer(), db(), decode(), drawCover(), encodeCanvas(), ensure() (+51 more)
 
 ### Community 48 - "focus-minimize-responsive.test.js"
-Cohesion: 0.22
-Nodes (6): assert, fs, inspectFocusLayout(), os, path, {
-  spawnPeer,
-  cleanupPeer,
-  createRoom,
-  evalJS,
-}
+Cohesion: 0.21
+Nodes (18): K(), patch(), q(), expiryText(), fileToIcon(), flushPendingLink(), handleLink(), iconPicker() (+10 more)
 
 ### Community 49 - "rnnoise-audio.test.js"
 Cohesion: 0.10
@@ -391,11 +385,11 @@ Nodes (57): addDetailTags(), addFiles(), advanceDetail(), bindContextMenu(), bin
 
 ### Community 53 - "groups.js"
 Cohesion: 0.07
-Nodes (78): activate(), activeCall(), adopt(), announceMyCall(), applyEffects(), applyRekey(), applyRekeys(), askOwnEpochs() (+70 more)
+Nodes (79): activate(), activeCall(), adopt(), announceMyCall(), applyEffects(), applyRekey(), applyRekeys(), askOwnEpochs() (+71 more)
 
 ### Community 54 - "net-settings.js"
-Cohesion: 0.14
-Nodes (36): askOwnDevices(), bindGoAccount(), buildChecks(), buildPeersInfo(), channelKey(), gather(), goAccountButton(), hostOf() (+28 more)
+Cohesion: 0.13
+Nodes (37): l(), askOwnDevices(), bindGoAccount(), buildChecks(), buildPeersInfo(), channelKey(), gather(), goAccountButton() (+29 more)
 
 ### Community 55 - "profile-media-p2p.test.js"
 Cohesion: 0.13
@@ -405,37 +399,36 @@ Nodes (11): assert, chunk(), crc32(), CRC_TABLE, crypto, fs, {
 }, os (+3 more)
 
 ### Community 56 - "group-view.js"
-Cohesion: 0.11
-Nodes (37): askProfile(), avatarFor(), bind(), buildModel(), fmtTime(), friendCandidates(), goAddFriendPage(), groupOnline() (+29 more)
+Cohesion: 0.36
+Nodes (8): assert, audioStillFlowing(), expectPicture(), rtp(), sampleScreen(), shareViaUi(), sleep(), { spawnPeer, cleanupPeer, createRoom, joinRoom, waitForPeerConnected, evalJS, waitFor }
 
 ### Community 57 - "store.js"
 Cohesion: 0.21
 Nodes (13): addControl(), addEvents(), allSpaces(), channelEvents(), controlOf(), countOf(), eventsOf(), getEvent() (+5 more)
 
 ### Community 58 - "server-dialogs.js"
-Cohesion: 0.09
-Nodes (45): audioCtx(), bellBurst(), bind(), changed(), choice(), customBuffer(), db(), decode() (+37 more)
+Cohesion: 0.15
+Nodes (30): audioCtx(), bellBurst(), bind(), changed(), choice(), customBuffer(), db(), decode() (+22 more)
 
 ### Community 60 - "harness.js"
-Cohesion: 0.10
-Nodes (15): assert, fs, path, { spawnPeer, cleanupPeer, evalJS, waitFor }, waitFor(), assert, becomeAccount(), clearToasts() (+7 more)
+Cohesion: 0.17
+Nodes (9): assert, assertNoLeak(), becomeAccount(), clearToasts(), fs, path, settled(), {
+  spawnPeer, cleanupPeer, evalJS, waitFor, waitStableIdentity,
+} (+1 more)
 
 ### Community 66 - "handlePeerDiscovered"
-Cohesion: 0.23
-Nodes (17): lbApply(), lbClamp(), lbClose(), lbComputeFitScale(), lbEnsure(), lbFit(), lbKeyHandler(), lbRotate() (+9 more)
+Cohesion: 0.21
+Nodes (18): lbApply(), lbClamp(), lbClose(), lbComputeFitScale(), lbCopyImage(), lbEnsure(), lbFit(), lbKeyHandler() (+10 more)
 
 ### Community 68 - "Lucky Wheel Feature"
-Cohesion: 0.07
-Nodes (86): addBot(), addBotMemory(), addLobbyChatMessage(), addressedMessageFor(), afterNight(), analyzeChatClaim(), applyBotReward(), applyBotRole() (+78 more)
+Cohesion: 0.06
+Nodes (87): addBot(), addBotMemory(), addLobbyChatMessage(), addressedMessageFor(), afterNight(), analyzeChatClaim(), applyBotReward(), applyBotRole() (+79 more)
 
 ### Community 69 - "Poke Feature Init"
-Cohesion: 0.08
-Nodes (28): assert, fs, inspectAtWidth(), path, {
-  spawnPeer,
-  cleanupPeer,
-  evalJS,
-  waitFor,
-}, evalJS(), assert, reasonOf() (+20 more)
+Cohesion: 0.05
+Nodes (44): assert, fs, openPage(), path, scrollTo(), shot(), {
+  spawnPeer, cleanupPeer, evalJS, waitFor, createRoom, joinRoom, waitForPeerConnected, waitStableIdentity,
+}, assert (+36 more)
 
 ### Community 70 - "Supabase Client Dependency"
 Cohesion: 0.12
@@ -454,42 +447,37 @@ Cohesion: 0.10
 Nodes (51): addGroupEvents(), afterKey(), askKeyLoop(), assertBodySafe(), assertPlainSafe(), boot(), cleanRec(), clearSent() (+43 more)
 
 ### Community 81 - "settings-language.test.js"
-Cohesion: 0.08
-Nodes (19): { spawnPeer, cleanupPeer, waitFor }, assert, fs, inspectControls(), path, {
-  spawnPeer,
-  cleanupPeer,
-  createRoom,
-  evalJS,
-}, assert, {
+Cohesion: 0.07
+Nodes (20): { spawnPeer, cleanupPeer, waitFor }, assert, {
   spawnPeer,
   cleanupPeer,
   evalJS,
   waitFor,
-} (+11 more)
+}, assert, { spawnPeer, cleanupPeer, evalJS }, cleanupPeer(), assert, fs (+12 more)
 
 ### Community 82 - "TeamSync localization terminology"
 Cohesion: 0.25
 Nodes (7): author, description, license, main, name, releaseName, version
 
 ### Community 84 - "showToast"
-Cohesion: 0.06
-Nodes (80): acceptFounderClaim(), addUser(), addVideoCard(), appendChat(), applyAudioBitrateToPeers(), applyFounder(), applyFounderSettingsSnapshot(), applyMicState() (+72 more)
+Cohesion: 0.07
+Nodes (74): acceptFounderClaim(), addUser(), addVideoCard(), applyAudioBitrateToPeers(), applyFounder(), applyFounderSettingsSnapshot(), applyMicState(), bindUI() (+66 more)
 
 ### Community 85 - "enterFocus"
-Cohesion: 0.14
-Nodes (7): createMultiBrokerClient(), SIGNALING_BROKERS, isJunkCandidate(), isValidId(), randomId(), RoomSession, turnEntriesFrom()
+Cohesion: 0.06
+Nodes (36): esc(), extractRoomId(), handleHash(), left(), offerRoom(), peerEvent(), render(), runUpdateCheck() (+28 more)
 
 ### Community 86 - "emoji.js"
-Cohesion: 0.38
-Nodes (7): attach(), choose(), closePopup(), openPicker(), renderPopup(), search(), tokenAtCaret()
+Cohesion: 0.30
+Nodes (9): getCookies(), n(), attach(), choose(), closePopup(), openPicker(), renderPopup(), search() (+1 more)
 
 ### Community 87 - "shell-teams.js"
-Cohesion: 0.22
-Nodes (20): activeFid(), bind(), buildCallToolbar(), clearFind(), closeFind(), inCall(), joinById(), mark() (+12 more)
+Cohesion: 0.23
+Nodes (19): activeFid(), bind(), buildCallToolbar(), clearFind(), closeFind(), inCall(), joinById(), meetNow() (+11 more)
 
 ### Community 88 - "setRemoteControlEnabled"
-Cohesion: 0.29
-Nodes (11): acquireInputHook(), handleLocalMouseDown(), handleLocalMouseMove(), hideVirtualCursor(), normalizePrimaryPoint(), releaseInputHook(), renderCursorForOwner(), setRemoteControlEnabled() (+3 more)
+Cohesion: 0.36
+Nodes (10): handleLocalMouseDown(), handleLocalMouseMove(), hideVirtualCursor(), normalizePrimaryPoint(), releaseRemoteHeldInput(), renderCursorForOwner(), setRemoteControlEnabled(), startLocalInputHook() (+2 more)
 
 ### Community 89 - "seed_machine_draft.py"
 Cohesion: 0.60
@@ -505,7 +493,7 @@ Nodes (6): applyDnsSettings(), createWindow(), getDnsProvider(), getTrayStrings(
 
 ### Community 92 - "i18n-coverage.test.js"
 Cohesion: 0.06
-Nodes (112): accentColor(), addOps(), announceRemoteActivity(), applyLive(), bboxOf(), bindUI(), buildSwatches(), call() (+104 more)
+Nodes (111): accentColor(), addOps(), announceRemoteActivity(), applyLive(), bboxOf(), bindUI(), buildSwatches(), call() (+103 more)
 
 ### Community 94 - "renderVirtualCursor"
 Cohesion: 0.40
@@ -528,7 +516,7 @@ Nodes (5): assert, fs, inspectWheel(), path, {
 }
 
 ### Community 98 - "direct-call.js"
-Cohesion: 0.25
+Cohesion: 0.27
 Nodes (20): accept(), announceEnd(), answered(), call(), decline(), dismissIncoming(), inviteFids(), inviteToCurrent() (+12 more)
 
 ### Community 99 - "media-collect-resize.test.js"
@@ -540,61 +528,59 @@ Cohesion: 0.42
 Nodes (8): bind(), bucket(), dirLabel(), entryHtml(), fmtDuration(), kindLabel(), render(), renderBadge()
 
 ### Community 101 - "createPeerConnection"
-Cohesion: 0.10
-Nodes (43): acceptServerInvite(), cleanFriendEventName(), completeOutgoingFriendship(), connectGlobalBroker(), copySettingsText(), deliverFriendRequest(), formatUserDateTime(), friendRequestRpc() (+35 more)
+Cohesion: 0.09
+Nodes (35): acceptServerInvite(), appendChat(), beginRoomOperation(), censoredTextHtml(), cleanFriendEventName(), cleanText(), completeOutgoingFriendship(), connectGlobalBroker() (+27 more)
 
 ### Community 102 - "quick-poll-redesign.test.js"
-Cohesion: 0.25
-Nodes (7): assert, fs, openPage(), path, scrollTo(), shot(), {
-  spawnPeer, cleanupPeer, evalJS, waitFor, createRoom, joinRoom, waitForPeerConnected, waitStableIdentity,
-}
+Cohesion: 0.16
+Nodes (17): assert, { captureExpr, compareLinear, WAV }, inboundAudioBytes(), measure(), sleep(), { spawnPeer, cleanupPeer, evalJS, waitFor, waitForShell, makeFriends, waitForPeerConnected }, assert, captureExpr() (+9 more)
 
 ### Community 103 - "shell-navigation.test.js"
 Cohesion: 0.17
 Nodes (15): accountCodeFor(), accountRefFor(), accountRefOf(), backupKeyFor(), credentialsFor(), deriveDeviceId(), displayCodeFor(), loadBackupKeys() (+7 more)
 
 ### Community 105 - "account-code-ui.test.js"
-Cohesion: 0.25
-Nodes (5): armNavCounter(), assert, http, navigateVia(), { spawnPeer, cleanupPeer, createRoom, joinRoom, waitForPeerConnected, evalJS, waitFor }
+Cohesion: 0.20
+Nodes (12): applyMic(), bindChannel(), dropPeer(), effectiveMic(), leave(), rnnoiseFailed(), sendHello(), setMic() (+4 more)
 
 ### Community 106 - "media-library.test.js"
 Cohesion: 0.40
-Nodes (4): assert, fs, path, {
-  spawnPeer,
-  cleanupPeer,
-  createRoom,
-  evalJS,
-  waitFor,
-}
-
-### Community 107 - "startPttHook"
-Cohesion: 0.83
-Nodes (4): pttHookKeydown(), pttHookKeyup(), startPttHook(), stopPttHook()
-
-### Community 108 - "getBroadcastAddresses"
-Cohesion: 0.67
-Nodes (3): getBroadcastAddresses(), getLocalIPs(), startDiscovery()
-
-### Community 109 - "quick-poll-redesign.test.js"
-Cohesion: 0.29
-Nodes (5): assert, fs, inspectPoll(), path, {
+Nodes (4): assert, fs, path, {
   spawnPeer,
   cleanupPeer,
   createRoom,
   evalJS,
+  waitFor,
 }
+
+### Community 107 - "startPttHook"
+Cohesion: 0.47
+Nodes (6): acquireInputHook(), pttHookKeydown(), pttHookKeyup(), releaseInputHook(), startPttHook(), stopPttHook()
+
+### Community 108 - "getBroadcastAddresses"
+Cohesion: 0.26
+Nodes (12): constructor(), createPeer(), d(), discover(), iceServers(), makeOffer(), onMqtt(), processSignal() (+4 more)
+
+### Community 109 - "quick-poll-redesign.test.js"
+Cohesion: 0.25
+Nodes (5): armNavCounter(), assert, http, navigateVia(), { spawnPeer, cleanupPeer, createRoom, joinRoom, waitForPeerConnected, evalJS, waitFor }
 
 ### Community 110 - "media-collect-resize.test.js"
 Cohesion: 0.40
-Nodes (4): assert, fs, path, { spawnPeer, cleanupPeer, evalJS, waitFor }
+Nodes (4): assert, fs, path, {
+  spawnPeer,
+  cleanupPeer,
+  evalJS,
+  waitFor,
+}
 
 ### Community 111 - "electronLanguages"
 Cohesion: 0.14
 Nodes (14): electronLanguages, ar, de, en-GB, en-US, es, es-419, fr (+6 more)
 
 ### Community 112 - "package.json"
-Cohesion: 0.10
-Nodes (20): @capacitor/android, @capacitor/cli, @capacitor/core, dependencies, @capacitor/android, @capacitor/core, description, devDependencies (+12 more)
+Cohesion: 0.08
+Nodes (23): @capacitor/android, @capacitor/app, @capacitor/cli, @capacitor/core, dependencies, @capacitor/android, @capacitor/app, @capacitor/core (+15 more)
 
 ### Community 113 - "MainActivity.java"
 Cohesion: 0.47
@@ -609,19 +595,53 @@ Cohesion: 0.60
 Nodes (3): ExampleInstrumentedTest, Test, RunWith
 
 ### Community 116 - "vite.config.js"
-Cohesion: 0.40
-Nodes (3): here, pkg, SHARED
+Cohesion: 0.33
+Nodes (4): here, pkg, SHARED, WEB_MANIFEST
 
 ### Community 118 - "gradlew"
 Cohesion: 0.83
 Nodes (3): gradlew script, die(), warn()
+
+### Community 125 - "i"
+Cohesion: 0.29
+Nodes (8): delete(), detectRoute(), get(), i(), o(), post(), put(), request()
+
+### Community 126 - "rnnoise-noise-suppression.js"
+Cohesion: 0.43
+Nodes (6): canCompileWasm(), createNoiseFilter(), isSupported(), loadArrayBuffer(), loadWasmBinary(), supportsWasmSimd()
+
+### Community 127 - "mute-deafen.test.js"
+Cohesion: 0.67
+Nodes (3): getBroadcastAddresses(), getLocalIPs(), startDiscovery()
+
+### Community 128 - "room-qr.js"
+Cohesion: 0.67
+Nodes (5): close(), onKey(), open(), qrSvg(), roomLink()
+
+### Community 129 - "focus-minimize-responsive.test.js"
+Cohesion: 0.33
+Nodes (5): assert, fs, inspectControls(), path, {
+  spawnPeer,
+  cleanupPeer,
+  createRoom,
+  evalJS,
+}
+
+### Community 130 - "friend-list-responsive.test.js"
+Cohesion: 0.33
+Nodes (5): assert, fs, inspectAtWidth(), path, {
+  spawnPeer,
+  cleanupPeer,
+  evalJS,
+  waitFor,
+}
 
 ## Ambiguous Edges - Review These
 - `window.handlePokeImgError() sprite fallback chain` → `PokeAPI (pokeapi.co)`  [AMBIGUOUS]
   index.html · relation: calls
 
 ## Knowledge Gaps
-- **455 isolated node(s):** `fs`, `path`, `crypto`, `fs`, `path` (+450 more)
+- **472 isolated node(s):** `fs`, `path`, `crypto`, `fs`, `path` (+467 more)
   These have ≤1 connection - possible missing edges or undocumented components.
 - **16 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
@@ -630,15 +650,15 @@ _Questions this graph is uniquely positioned to answer:_
 
 - **What is the exact relationship between `window.handlePokeImgError() sprite fallback chain` and `PokeAPI (pokeapi.co)`?**
   _Edge tagged AMBIGUOUS (relation: calls) - confidence is low._
-- **Why does `label()` connect `rnnoise-audio.test.js` to `createPeerConnection`, `Electron Builder Config`, `E2E Test: MQTT/First Run`, `ts-ui.js`, `shell-friends.js`, `E2E Test: RNNoise Toggle`, `Whiteboard Feature`, `shell-teams.js`, `group-view.js`, `server-dialogs.js`?**
-  _High betweenness centrality (0.180) - this node is a cross-community bridge._
-- **Why does `line()` connect `i18n-coverage.test.js` to `diagnose.js`, `Lucky Wheel Feature`, `net-settings.js`?**
-  _High betweenness centrality (0.144) - this node is a cross-community bridge._
-- **Why does `render()` connect `Lucky Wheel Feature` to `rnnoise-audio.test.js`, `i18n-coverage.test.js`?**
-  _High betweenness centrality (0.135) - this node is a cross-community bridge._
+- **Why does `n()` connect `emoji.js` to `Audio Bitrate & Mic Controls`, `account-code-ui.test.js`, `getBroadcastAddresses`, `ts-ui.js`, `i18n-coverage.test.js`, `focus-minimize-responsive.test.js`, `rnnoise-audio.test.js`, `Diagnostics Tool`, `Yapay Denetleyici Tool`, `censorProfaneText`, `net-settings.js`, `dm-e2ee.js`, `i`?**
+  _High betweenness centrality (0.197) - this node is a cross-community bridge._
+- **Why does `i()` connect `i` to `UNO Card Game`, `account-code-ui.test.js`, `E2E Test: MQTT/First Run`, `activity.js`, `seed_machine_draft.py`, `focus-minimize-responsive.test.js`, `Chat Messaging & Invites`, `enterFocus`, `net-settings.js`, `emoji.js`, `Yapay Denetleyici Tool`?**
+  _High betweenness centrality (0.148) - this node is a cross-community bridge._
+- **Why does `active()` connect `rnnoise-audio.test.js` to `WebRTC ICE & TURN`, `createWindow`, `Electron Builder Config`?**
+  _High betweenness centrality (0.123) - this node is a cross-community bridge._
 - **What connects `fs`, `path`, `crypto` to the rest of the system?**
-  _455 weakly-connected nodes found - possible documentation gaps or missing edges._
+  _472 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `UNO Card Game` be split into smaller, more focused modules?**
-  _Cohesion score 0.11279953243717125 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.11016949152542373 - nodes in this community are weakly interconnected._
 - **Should `App Shell & Pokedex Data` be split into smaller, more focused modules?**
   _Cohesion score 0.07767722473604827 - nodes in this community are weakly interconnected._

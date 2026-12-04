@@ -17,6 +17,13 @@ module.exports = async function run() {
     if (!aFriendId) throw new Error('A has no persistent friendId');
     const roomId = await createRoom(a);
 
+    // Katılma isteği artık yalnızca gerçek arkadaştan kabul edilir (sahte adla
+    // oda ID + şifre alma açığı). A, B'yi arkadaş olarak tanısın; kartta
+    // mesajdaki değil, kayıtlı ad gösterilir.
+    const bFriendId = await evalJS(b.client, `window.state.friendId`);
+    if (!bFriendId) throw new Error('B has no persistent friendId');
+    await evalJS(a.client, `window.state.friends[${JSON.stringify(bFriendId)}] = { name: 'GuestVeli', online: true }; 1`);
+
     // B, A'nın kalıcı kimliğine katılma isteği yollar (arkadaş listesindeki akışla aynı fonksiyon).
     await evalJS(b.client, `window.requestJoinRoom(${JSON.stringify(aFriendId)}); 1`);
 

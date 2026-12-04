@@ -257,7 +257,7 @@ module.exports = async function run() {
         quality: localStorage.getItem('teamsync_media_quality'),
         fps: localStorage.getItem('teamsync_stream_fps'),
         previews: localStorage.getItem('teamsync_stream_previews'),
-        shareAudio: localStorage.getItem('teamsync_share_system_audio'),
+        shareAudio: localStorage.getItem('teamsync_share_system_audio_v2'),
         simpleUi: localStorage.getItem('teamsync_simple_ui'),
         micVolume: localStorage.getItem('teamsync_mic_volume'),
         speakerVolume: localStorage.getItem('teamsync_speaker_volume'),

@@ -497,23 +497,29 @@
   const seenNonces = new Map();  // nonce -> at
   let lastHelloReply = 0;
   let inbox = [];
+  let junk = [];
   let signingOut = false;
 
   async function onAccountEvent(data) {
     if (!data || typeof data.d !== 'string' || data.d.length > 4000) return;
     const now = Date.now();
+    // Sınır iki ayrı sayaçla: çözülemeyen (çöp) mesajlar kendi kotasını tüketir,
+    // böylece ID'yi bilen biri dakikada 60+ çöp yollayarak kendi cihazlarımızın
+    // gerçek çıkış/yedek/kimlik mesajlarını düşüremez.
+    junk = junk.filter(x => now - x < 60000);
+    if (junk.length > 600) return;
     inbox = inbox.filter(x => now - x < 60000);
     if (inbox.length > 60) return;
-    inbox.push(now);
     const key = await channelKey().catch(() => null);
     if (!key) return;
     let body;
     try {
       const all = unb64(data.d);
-      if (all.length < 13) return;
+      if (all.length < 13) { junk.push(now); return; }
       const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: all.slice(0, 12), additionalData: new TextEncoder().encode(st().friendId) }, key, all.slice(12));
       body = JSON.parse(new TextDecoder().decode(plain));
-    } catch (e) { return; }   // başka hesabın / eski kodun anahtarı: yok say
+    } catch (e) { junk.push(now); return; }   // başka hesabın / eski kodun anahtarı: yok say
+    inbox.push(now);
     if (!body || typeof body !== 'object' || !DEVICE_RE.test(body.dv || '')) return;
     if (!Number.isFinite(body.ts) || Math.abs(now - body.ts) > 120000) return;
     if (typeof body.n !== 'string' || seenNonces.has(body.n)) return;

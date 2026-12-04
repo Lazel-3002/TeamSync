@@ -1092,16 +1092,29 @@
     send({ type: 'wb2-img-end', id });
   }
 
-  function receiveImagePart(msg) {
+  // Yarım kalan aktarımlar: gönderen başına en fazla 4, en fazla 60 sn bekler.
+  // Anahtar gönderen + id: başka bir eş, süren bir aktarımın parçalarını ezemez;
+  // "-end" hiç gelmeyen aktarımlar da sonsuza dek bellekte kalmaz.
+  const IMG_PENDING_PER_PEER = 4;
+  const IMG_PENDING_TTL_MS = 60000;
+  function receiveImagePart(peerId, msg) {
     const id = String(msg.id || '').slice(0, 24);
     if (!id) return;
+    const key = `${String(peerId || '')}|${id}`;
     if (msg.type === 'wb2-img-begin') {
       const total = Number(msg.total);
-      if (!Number.isFinite(total) || total <= 0 || total > 400) return;
-      imageParts.set(id, { total, parts: new Array(total).fill(null) });
+      if (!Number.isInteger(total) || total <= 0 || total > 400) return;
+      const now = Date.now();
+      let mine = 0;
+      imageParts.forEach((p, k) => {
+        if (now - p.at > IMG_PENDING_TTL_MS) imageParts.delete(k);
+        else if (p.from === peerId) mine++;
+      });
+      if (mine >= IMG_PENDING_PER_PEER && !imageParts.has(key)) return;
+      imageParts.set(key, { total, parts: new Array(total).fill(null), at: now, from: peerId });
       return;
     }
-    const pending = imageParts.get(id);
+    const pending = imageParts.get(key);
     if (!pending) return;
     if (msg.type === 'wb2-img-part') {
       const seq = Number(msg.seq);
@@ -1111,7 +1124,7 @@
       return;
     }
     // wb2-img-end
-    imageParts.delete(id);
+    imageParts.delete(key);
     if (pending.parts.some(p => p === null)) return;   // eksik parça: yok say
     storeImage(id, pending.parts.join(''));
   }
@@ -1915,7 +1928,7 @@
       case 'wb2-img-begin':
       case 'wb2-img-part':
       case 'wb2-img-end':
-        receiveImagePart(msg);
+        receiveImagePart(peerId, msg);
         break;
       case 'wb2-clear':
         clearLocal();

@@ -148,7 +148,15 @@
   }
 
   document.addEventListener('ts:call', e => {
-    if (e.detail && e.detail.active) begin(); else finish();
+    // Anahtar yenilenince grup araması / ses kanalı yeni odaya geçer
+    // (state.roomHopping): bu tek bir görüşmedir, iki kayda bölünmesin.
+    const hopping = !!(window.state && window.state.roomHopping);
+    if (e.detail && e.detail.active) {
+      if (hopping && session) { session.roomId = (window.state && window.state.room) || session.roomId; return; }
+      begin();
+    } else if (!hopping) {
+      finish();
+    }
   });
   window.addEventListener('beforeunload', finish);
 

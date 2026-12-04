@@ -11,6 +11,10 @@
   const $ = id => document.getElementById(id);
   const esc = v => window.TSUI.esc(v);
   const tr = (k, v) => window.TSUI.tr(k, v);
+  // Karşı taraftan gelen medya/dosya içeriği: yalnızca data:/blob: kabul edilir
+  // (javascript: gibi adresler esc() ile engellenmez). renderer.js'deki
+  // safeMediaUrl ile aynı kural; o yüklenmemişse hiçbir şey gösterilmez.
+  const safeUrl = (v, type) => (typeof window.safeMediaUrl === 'function' ? window.safeMediaUrl(v, type) : '');
   const svg = (d, w = 20, sw = 2) => `<svg viewBox="0 0 24 24" width="${w}" height="${w}" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
   const ICON = {
     video: '<rect x="2" y="6" width="14" height="12" rx="3"/><path d="M16 10.5 22 7v10l-6-3.5"/>',
@@ -222,9 +226,9 @@
     const who = m => (m.sender === 'me' ? (window.state.myName || tr('dm.me')) : (f.name || fid));
     const when = m => (m.timestamp && window.TSDM ? `${window.TSDM.dayLabel(m.timestamp)}` : '');
     if (dmTab === 'photos') {
-      const media = msgs.filter(m => m.type === 'image' || m.type === 'video').reverse();
+      const media = msgs.filter(m => (m.type === 'image' || m.type === 'video') && safeUrl(m.content, m.type)).reverse();
       host.innerHTML = media.length ? `<div class="dm-photos">${media.map(m => {
-        const src = esc(m.content);
+        const src = esc(safeUrl(m.content, m.type));
         const name = esc(m.fileName || '');
         return m.type === 'image'
           ? `<figure class="dm-photo"><img src="${src}" class="chat-img" alt="${name}" data-media-name="${name}" loading="lazy" /><figcaption>${esc(tr('dmh.sharedBy', { name: who(m), when: when(m) }))}</figcaption></figure>`
@@ -232,7 +236,7 @@
       }).join('')}</div>` : `<div class="dm-media-empty">${svg(ICON.file, 40, 1.5)}<p>${esc(tr('dmh.noPhotos'))}</p></div>`;
       return;
     }
-    const files = msgs.filter(m => m.type === 'file').reverse();
+    const files = msgs.filter(m => m.type === 'file' && safeUrl(m.content, 'file')).reverse();
     host.innerHTML = files.length ? `<ul class="dm-files">${files.map(m => {
       const name = m.fileName || 'dosya';
       const ext = (String(name).split('.').pop() || '').slice(0, 4).toUpperCase();
@@ -240,7 +244,7 @@
         <li class="dm-file-row">
           <span class="dm-file-ico" data-ext="${esc(ext)}">${svg(ICON.file, 22)}<b>${esc(ext)}</b></span>
           <span class="dm-file-copy"><strong>${esc(name)}</strong><small>${esc(tr('dmh.sharedBy', { name: who(m), when: when(m) }))}</small></span>
-          <a class="ts-icon-btn" href="${esc(m.content)}" download="${esc(name)}" title="${esc(tr('dmh.download'))}">${svg(ICON.download, 18)}</a>
+          <a class="ts-icon-btn" href="${esc(safeUrl(m.content, 'file'))}" download="${esc(name)}" title="${esc(tr('dmh.download'))}">${svg(ICON.download, 18)}</a>
         </li>`;
     }).join('')}</ul>` : `<div class="dm-media-empty">${svg(ICON.file, 40, 1.5)}<p>${esc(tr('dmh.noFiles'))}</p></div>`;
   }
