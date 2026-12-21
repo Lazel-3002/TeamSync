@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /*
- * TeamSync ağ tanılaması — "mobil veride neden konuşamıyoruz?" sorusunun
+ * SkyBuddi ağ tanılaması — "mobil veride neden konuşamıyoruz?" sorusunun
  * kesin cevabı. Hiçbir bağımlılık kullanmaz, uygulamayı açmaya gerek yoktur:
  *
  *   npm run diag:net
@@ -224,7 +224,7 @@ const line = () => console.log('-'.repeat(64));
 (async () => {
   const args = parseArgs(process.argv.slice(2));
   console.log('');
-  console.log('TeamSync ağ tanılaması');
+  console.log('SkyBuddi ağ tanılaması');
   line();
 
   // 1) STUN + genel IP

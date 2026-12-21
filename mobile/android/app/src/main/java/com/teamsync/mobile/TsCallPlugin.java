@@ -55,7 +55,7 @@ public class TsCallPlugin extends Plugin {
             ActivityCompat.requestPermissions(getActivity(), new String[]{Manifest.permission.POST_NOTIFICATIONS}, 4102);
         }
         Intent i = new Intent(ctx, CallService.class)
-                .putExtra(CallService.EXTRA_TITLE, call.getString("title", "TeamSync"))
+                .putExtra(CallService.EXTRA_TITLE, call.getString("title", "SkyBuddi"))
                 .putExtra(CallService.EXTRA_TEXT, call.getString("text", "Sesli odadasın"));
         try {
             ContextCompat.startForegroundService(ctx, i);
@@ -129,7 +129,7 @@ public class TsCallPlugin extends Plugin {
         PendingIntent pi = PendingIntent.getActivity(ctx, 1, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification n = new NotificationCompat.Builder(ctx, EVENTS_CHANNEL)
                 .setSmallIcon(android.R.drawable.stat_notify_chat)
-                .setContentTitle(call.getString("title", "TeamSync"))
+                .setContentTitle(call.getString("title", "SkyBuddi"))
                 .setContentText(call.getString("text", ""))
                 .setContentIntent(pi)
                 .setAutoCancel(true)

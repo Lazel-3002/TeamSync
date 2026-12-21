@@ -1,5 +1,5 @@
 /**
- * TeamSync Uçtan Uca Şifreleme (E2EE) Modülü
+ * SkyBuddi Uçtan Uca Şifreleme (E2EE) Modülü
  * Askeri Düzey Elliptic Curve Diffie-Hellman (ECDH) ve AES-GCM entegrasyonu.
  */
 

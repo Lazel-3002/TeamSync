@@ -1,4 +1,4 @@
-/* TeamSync — özel renk seçici.
+/* SkyBuddi — özel renk seçici.
  *
  * Electron'da <input type="color"> tıklanınca Chromium'un yerel Windows
  * diyaloğu açılıyor; görünümü CSS ile değiştirilemiyor. Burada o diyaloğu

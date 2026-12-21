@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /*
- * Checks reviewable TeamSync locale catalogues. A translation may only be
+ * Checks reviewable SkyBuddi locale catalogues. A translation may only be
  * released when every structured and legacy UI key has an explicit value.
  */
 const fs = require('fs');

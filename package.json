@@ -1,6 +1,6 @@
 {
   "name": "teamsync",
-  "version": "1.0.19",
+  "version": "1.0.20",
   "releaseName": "Gece Meclisi",
   "description": "P2P sesli/görüntülü/ekran paylaşımı + uzaktan kontrol - sunucusuz",
   "main": "main.js",
@@ -17,7 +17,7 @@
     "i18n:audit": "node tools/i18n/audit-locales.js",
     "i18n:build-runtime": "node tools/i18n/build-runtime-catalogs.js"
   },
-  "author": "TeamSync",
+  "author": "SkyBuddi",
   "license": "MIT",
   "dependencies": {
     "@ghostery/adblocker-electron": "^2.18.1",
@@ -42,7 +42,7 @@
   },
   "build": {
     "appId": "com.TeamSync.voice",
-    "productName": "TeamSync",
+    "productName": "SkyBuddi",
     "npmRebuild": false,
     "directories": {
       "output": "dist"
@@ -66,6 +66,7 @@
       "!mobile"
     ],
     "win": {
+      "executableName": "TeamSync",
       "icon": "assets/icon.png",
       "target": [
         {
@@ -81,7 +82,7 @@
       "perMachine": false,
       "deleteAppDataOnUninstall": false,
       "runAfterFinish": true,
-      "artifactName": "TeamSync-Setup-${version}.${ext}"
+      "artifactName": "SkyBuddi-Setup-${version}.${ext}"
     },
     "publish": [
       {
@@ -93,7 +94,7 @@
     ],
     "protocols": [
       {
-        "name": "TeamSync",
+        "name": "SkyBuddi",
         "schemes": [
           "teamsync"
         ]

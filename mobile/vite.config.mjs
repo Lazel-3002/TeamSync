@@ -22,7 +22,7 @@ const SHARED = [
 ];
 // Web sürümü ana ekrana eklenebilsin (iPhone: Safari > Paylaş > Ana Ekrana Ekle).
 const WEB_MANIFEST = {
-  name: 'TeamSync', short_name: 'TeamSync', start_url: './', display: 'standalone',
+  name: 'SkyBuddi', short_name: 'SkyBuddi', start_url: './', display: 'standalone',
   background_color: '#1e1828', theme_color: '#1e1828', lang: 'tr',
   icons: [{ src: 'icon.png', sizes: '512x512', type: 'image/png', purpose: 'any' }],
 };

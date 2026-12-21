@@ -2,7 +2,7 @@
   "name": "teamsync-mobile",
   "version": "1.0.1",
   "private": true,
-  "description": "TeamSync telefon sürümü (Android). Sürüm numarası masaüstünden ayrıdır: PC 1.0.x, Mobil 1.0.x.",
+  "description": "SkyBuddi telefon sürümü (Android). Sürüm numarası masaüstünden ayrıdır: PC 1.0.x, Mobil 1.0.x.",
   "scripts": {
     "dev": "vite",
     "build": "vite build",

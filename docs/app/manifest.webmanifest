@@ -1,6 +1,6 @@
 {
-  "name": "TeamSync",
-  "short_name": "TeamSync",
+  "name": "SkyBuddi",
+  "short_name": "SkyBuddi",
   "start_url": "./",
   "display": "standalone",
   "background_color": "#1e1828",

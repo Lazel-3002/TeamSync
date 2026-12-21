@@ -1,6 +1,6 @@
 # RNNoise runtime assets
 
-These local assets power TeamSync's real-time, on-device RNNoise microphone
+These local assets power SkyBuddi's real-time, on-device RNNoise microphone
 filter. No CDN, account, API key, or paid service is used.
 
 - `workletProcessor.js`, `rnnoise.wasm`, and `rnnoise_simd.wasm` come from

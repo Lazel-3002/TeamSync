@@ -1,7 +1,7 @@
-# TeamSync localization terminology
+# SkyBuddi localization terminology
 
 `teamsync-ui-terminology.tsv.gz` is a compact, UTF-8 reference glossary for
-TeamSync's recurring interface terms. It is deliberately a **terminology
+SkyBuddi's recurring interface terms. It is deliberately a **terminology
 reference**, not a machine-translation dictionary and not a runtime fallback.
 A spelling dictionary can validate a word but cannot produce a natural,
 context-aware UI translation.

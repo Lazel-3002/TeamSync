@@ -1,4 +1,6 @@
 const { app, BrowserWindow, ipcMain, desktopCapturer, globalShortcut, Menu, Notification, powerMonitor, powerSaveBlocker, screen, shell, Tray, nativeImage, safeStorage } = require('electron');
+// Görünen ad SkyBuddi; bu iç ad BİLEREK eski kalıyor: userData klasörü
+// (hesap, anahtarlar, mesaj geçmişi) bundan türüyor. Değişirse herkes sıfırlanır.
 app.name = 'TeamSync';
 // Donanım hızlandırma tercihi ayarlardan değiştirilebilir (settings.json).
 // Varsayılan: AÇIK — backdrop-filter (buzlu cam) yalnızca GPU açıkken çalışır.
@@ -625,7 +627,7 @@ function createWindow() {
       if (s.theme === 'custom' && /^#[0-9a-f]{6}$/i.test(s.customBg || '')) return s.customBg;
       return THEME_BG_COLORS[s.theme] || '#1e1f22';
     })(),
-    title: 'TeamSync - P2P',
+    title: 'SkyBuddi - P2P',
     icon: path.join(__dirname, 'assets', 'icon.png'),
     autoHideMenuBar: true,
     webSecurity: true,
@@ -702,12 +704,12 @@ function createWindow() {
   const _loadTarget = process.env.REACT_DEV === 'true' ? 'http://localhost:5173' : _indexPath;
   if (process.env.REACT_DEV === 'true') {
     mainWindow.loadURL('http://localhost:5173').catch((err) => {
-      console.error('[TeamSync] Geliştirme arayüzü yüklenemedi:', err.message);
+      console.error('[SkyBuddi] Geliştirme arayüzü yüklenemedi:', err.message);
     });
     // mainWindow.webContents.openDevTools();
   } else {
     mainWindow.loadFile(_indexPath).catch((err) => {
-      console.error('[TeamSync] Üretim arayüzü yüklenemedi:', err.message);
+      console.error('[SkyBuddi] Üretim arayüzü yüklenemedi:', err.message);
     });
   }
   Menu.setApplicationMenu(null);
@@ -976,13 +978,13 @@ const MAIN_I18N = {
   tr: {
     trayShow: 'Uygulamayı Göster',
     trayQuit: 'Tamamen Çıkış Yap',
-    hideNotifTitle: 'TeamSync Arka Planda',
+    hideNotifTitle: 'SkyBuddi Arka Planda',
     hideNotifBody: 'Uygulama tamamen kapatılmadı. Sağ alt köşedeki simgeye sağ tıklayarak çıkış yapabilirsiniz.'
   },
   en: {
     trayShow: 'Show App',
     trayQuit: 'Quit Completely',
-    hideNotifTitle: 'TeamSync is running in the background',
+    hideNotifTitle: 'SkyBuddi is running in the background',
     hideNotifBody: 'The app was not fully closed. Right-click the tray icon to quit completely.'
   }
 };
@@ -1740,7 +1742,7 @@ ipcMain.on('direct-connect', (event, ip) => {
 
 // --- Bas-Konuş: uiohook ile basma + BIRAKMA ---------------------------------
 // globalShortcut yalnızca basmayı bildirir (bırakma olayı yoktur) ve tuşu tüm
-// sistemde yutar: TeamSync arka plandayken tuş bırakılınca mikrofon açık
+// sistemde yutar: SkyBuddi arka plandayken tuş bırakılınca mikrofon açık
 // kalıyor, Space atanmışsa başka uygulamalarda boşluk yazılamıyordu. uiohook
 // varsa tuş yutulmadan izlenir: ilk basışta 'ptt-trigger' {source:'hook'},
 // bırakınca 'ptt-release' gönderilir (otomatik tekrarlar yok sayılır).
@@ -2242,7 +2244,7 @@ app.whenReady().then(async () => {
   setupAutoUpdater();
 
   tray = new Tray(nativeImage.createFromPath(path.join(__dirname, 'assets', 'icon.png')).resize({ width: 32, height: 32 })); // Bayrak üretilene dek logo
-  tray.setToolTip('TeamSync');
+  tray.setToolTip('SkyBuddi');
 
   // Custom CSS Tray Menu Window
   trayMenuWindow = new BrowserWindow({

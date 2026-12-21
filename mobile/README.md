@@ -1,4 +1,4 @@
-# TeamSync Mobil (Android)
+# SkyBuddi Mobil (Android)
 
 Telefon sürümü. Sürüm numarası masaüstünden **ayrıdır**:
 

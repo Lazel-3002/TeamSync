@@ -22,7 +22,7 @@ export default function Titlebar() {
     }}>
       <div style={{ display: 'flex', alignItems: 'center', paddingLeft: '12px' }}>
         <div style={{ fontSize: '14px', marginRight: '8px' }}>🎙️</div>
-        <div style={{ fontSize: '13px', fontWeight: 600, color: '#f8fafc', letterSpacing: '0.5px' }}>TeamSync</div>
+        <div style={{ fontSize: '13px', fontWeight: 600, color: '#f8fafc', letterSpacing: '0.5px' }}>SkyBuddi</div>
       </div>
       <div style={{ display: 'flex', height: '100%', WebkitAppRegion: 'no-drag' }}>
         <button onClick={handleForceQuit} title="Görev Sonlandır" style={btnStyleRed}>

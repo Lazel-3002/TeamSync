@@ -9545,7 +9545,7 @@ const I18N = {
     'settings.userSettings': 'KULLANICI AYARLARI',
     'settings.appSettings': 'UYGULAMA AYARLARI',
     'settings.general': 'Genel',
-    'settings.generalLead': "TeamSync'in görünümünü ve performansını yönet.",
+    'settings.generalLead': "SkyBuddi'nin görünümünü ve performansını yönet.",
     'settings.simpleUi': 'Sade görünüm',
     'settings.simpleUiDesc': 'Gradyanları, renk karışımlarını ve parlama efektlerini kaldırarak yalnızca seçili renk paletini kullanır.',
     'settings.motionFx': "Animasyonlar ve ışık efektleri",
@@ -9843,7 +9843,7 @@ const I18N = {
     'settings.userSettings': 'USER SETTINGS',
     'settings.appSettings': 'APP SETTINGS',
     'settings.general': 'General',
-    'settings.generalLead': 'Manage the appearance and performance of TeamSync.',
+    'settings.generalLead': 'Manage the appearance and performance of SkyBuddi.',
     'settings.simpleUi': 'Simple appearance',
     'settings.simpleUiDesc': 'Uses only the selected color palette by removing gradients, mixed colors, and glow effects.',
     'settings.motionFx': "Animations and light effects",
@@ -10320,7 +10320,7 @@ Object.assign(LEGACY_TEXT_EN, {
   'Başlatınca boşlukları botla doldur': 'Fill empty seats with bots when starting',
   'En az 2 oyuncu gerekli. Arkadaşlarının katılmasını bekle…': 'At least 2 players are required. Waiting for friends to join…',
   'HIZLI ANKET': 'QUICK POLL',
-  'TEAMSYNC KARAR ALANI': 'TEAMSYNC DECISION SPACE',
+  'SKYBUDDI KARAR ALANI': 'SKYBUDDI DECISION SPACE',
   'CANLI ÖNİZLEME': 'LIVE PREVIEW',
   'HAZIRLANIYOR': 'PREPARING',
   'Oylar oda içinde canlı ve eş zamanlı güncellenir.': 'Votes update live and simultaneously in the room.',
@@ -10366,7 +10366,7 @@ Object.assign(LEGACY_TEXT_EN, {
   'Her katılımcının tek oy hakkı var.': 'Each participant has one vote.',
   'Sonuç bekleniyor': 'Waiting for results',
   'İlk sonuç burada görünecek.': 'The first result will appear here.',
-  'TEAMSYNC OYUNU': 'TEAMSYNC GAME',
+  'SKYBUDDI OYUNU': 'SKYBUDDI GAME',
   '01 · ÇARKI HAZIRLA': '01 · PREPARE THE WHEEL',
   'Kararı çarka bırak. En az 2, en fazla 15 seçenek kullanabilirsin.': 'Leave the decision to the wheel. You can use at least 2 and at most 15 options.',
   'Takımlar': 'Teams',
@@ -10446,7 +10446,7 @@ Object.assign(LEGACY_TEXT_EN, {
   'Geçerli bir ID girin.': 'Enter a valid ID.',
   'Bu kişi zaten arkadaşın!': 'This person is already your friend!',
   'Lütfen bir Sunucu ID girin!': 'Enter a Server ID!',
-  'TeamSync\'ten ayrılmak istermisiniz?': 'Do you want to leave TeamSync?',
+  'SkyBuddi\'den ayrılmak istermisiniz?': 'Do you want to leave SkyBuddi?',
   'Emin misiniz?': 'Are you sure?',
   'metered.ca\'dan ücretsiz hesap açıp buraya TURN bilgilerinizi girin. Kolay yol: Metered panelindeki "credentials API" adresini (https://...metered.live/api/v1/turn/credentials?apiKey=...) URL alanına yapıştırın, kullanıcı adı/şifre boş kalabilir. Odada TEK kişinin girmesi yeterli — diğerlerine otomatik paylaşılır.': 'Create a free account at metered.ca and enter your TURN details here. The easiest way is to paste the credentials API URL from the Metered panel (https://...metered.live/api/v1/turn/credentials?apiKey=...) into the URL field; username and password may be left blank. Only one person in the room needs to enter it — it is shared automatically with everyone else.'
 });
@@ -11914,7 +11914,7 @@ function openUserSettings(panel = 'general') {
   const profile = (() => {
     try { return JSON.parse(localStorage.getItem('teamsync_profile') || '{}'); } catch (e) { return {}; }
   })();
-  if (profileName) profileName.textContent = (typeof state !== 'undefined' && state.myName) || profile.name || 'TeamSync';
+  if (profileName) profileName.textContent = (typeof state !== 'undefined' && state.myName) || profile.name || 'SkyBuddi';
 
   document.getElementById('user-turn-url').value = localStorage.getItem('teamsync_turn_url') || '';
   document.getElementById('user-turn-user').value = localStorage.getItem('teamsync_turn_user') || '';
@@ -12859,7 +12859,7 @@ function applyPttMode(enabled) {
     if (!state.pttAttached) {
       window.electronAPI.onPTT((_event, info) => {
         if (!state.pttMode) return;
-        // uiohook yolu tuşu yutmaz: TeamSync odaktayken bir yazı alanına
+        // uiohook yolu tuşu yutmaz: SkyBuddi odaktayken bir yazı alanına
         // Bas-Konuş tuşu yazılıyorsa (ör. Space ile mesaj yazmak) mikrofon
         // açılmaz, tuş normal yazılır. globalShortcut yedeği tuşu zaten
         // yuttuğu için orada eski davranış (her durumda konuş) korunur.
@@ -12867,7 +12867,7 @@ function applyPttMode(enabled) {
             && window.isShortcutTypingTarget && window.isShortcutTypingTarget(document.activeElement)) return;
         if (state.deafened) return; // sağırken konuşma gönderilmez
         // globalShortcut yedeği (uiohook yok): yalnızca basış gelir, bırakış
-        // gelmez. TeamSync arka plandayken (oyun) ilk basış mikrofonu oturum
+        // gelmez. SkyBuddi arka plandayken (oyun) ilk basış mikrofonu oturum
         // boyunca açık bırakıyordu. Her basışta (otomatik tekrarlar dahil)
         // yenilenen bir zamanlayıcı, tuş bırakılınca mikrofonu kapatır.
         if (!info || info.source !== 'hook') {
@@ -12954,7 +12954,7 @@ async function showShareModal() {
   const wrap = document.getElementById('sources');
   const showPreviews = localStorage.getItem(USER_STREAM_PREVIEWS_KEY) !== '0';
   const shareAudio = document.getElementById('share-audio');
-  // Varsayılan KAPALI: Windows'ta sistem sesi (loopback) TeamSync'in çaldığı
+  // Varsayılan KAPALI: Windows'ta sistem sesi (loopback) SkyBuddi'nin çaldığı
   // diğer katılımcıların seslerini de yakalar; açıkken herkes kendi sesini ekran
   // sesi kanalından yankı olarak duyuyordu. Kullanıcı bilerek açabilir.
   if (shareAudio) shareAudio.checked = localStorage.getItem(USER_SHARE_SYSTEM_AUDIO_KEY) === '1';
@@ -16605,7 +16605,7 @@ window.isShortcutTypingTarget = isShortcutTypingTarget;
   }
 
   function renderHeader(game) {
-    return `<header class="namecity-header"><button id="nc-close-top" class="namecity-exit" type="button">Odadan çık</button><div><span class="namecity-kicker">TEAMSYNC · ${esc(catalog(game).name.toUpperCase())}</span><h2>İsim-Şehir</h2><p>Harf aynı, cevaplar farklı. Geçerli olup olmadığına oda karar verir.</p></div><div class="namecity-players">${players(game).map(p => `<span class="namecity-player-pill">${esc(p.name)}</span>`).join('')}</div></header>`;
+    return `<header class="namecity-header"><button id="nc-close-top" class="namecity-exit" type="button">Odadan çık</button><div><span class="namecity-kicker">SKYBUDDI · ${esc(catalog(game).name.toUpperCase())}</span><h2>İsim-Şehir</h2><p>Harf aynı, cevaplar farklı. Geçerli olup olmadığına oda karar verir.</p></div><div class="namecity-players">${players(game).map(p => `<span class="namecity-player-pill">${esc(p.name)}</span>`).join('')}</div></header>`;
   }
 
   function renderSetup() {

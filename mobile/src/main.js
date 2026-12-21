@@ -108,7 +108,7 @@ $('join-form').addEventListener('submit', async (e) => {
     $('btn-join').textContent = 'Odaya katıl';
     $('join-error').textContent = err && err.name === 'NotAllowedError'
       ? (isNative()
-        ? 'Mikrofon izni verilmedi. Ayarlar > Uygulamalar > TeamSync > İzinler kısmından açabilirsin.'
+        ? 'Mikrofon izni verilmedi. Ayarlar > Uygulamalar > SkyBuddi > İzinler kısmından açabilirsin.'
         : 'Mikrofon izni verilmedi. Adres çubuğundaki kilit simgesinden izin verebilirsin.')
       : 'Katılınamadı: ' + (err && err.message ? err.message : err);
     return;
@@ -119,7 +119,7 @@ $('join-form').addEventListener('submit', async (e) => {
   $('join').classList.add('hidden');
   $('room-screen').classList.remove('hidden');
   // Ekran kilitlenince de görüşme sürsün: Android ön plan servisi.
-  startCallService('TeamSync', 'Sesli odadasın');
+  startCallService('SkyBuddi', 'Sesli odadasın');
   requestNotifications();
   if (!isNative() && 'Notification' in window && Notification.permission === 'default') {
     Notification.requestPermission().catch(() => {});
@@ -151,7 +151,7 @@ function status(kind) {
 // girince ya da çıkınca bildirim.
 function peerEvent(kind, peer) {
   if (!document.hidden) return;
-  notify('TeamSync', kind === 'join' ? `${peer.name} odaya katıldı` : `${peer.name} odadan ayrıldı`);
+  notify('SkyBuddi', kind === 'join' ? `${peer.name} odaya katıldı` : `${peer.name} odadan ayrıldı`);
 }
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -227,7 +227,7 @@ async function runUpdateCheck() {
   $('update-banner').classList.remove('hidden');
   if (store.get('notified_update') !== pendingUpdate.version) {
     store.set('notified_update', pendingUpdate.version);
-    notify('TeamSync güncellemesi', `Sürüm ${pendingUpdate.version} hazır. Açıp "Güncelle"ye dokun.`);
+    notify('SkyBuddi güncellemesi', `Sürüm ${pendingUpdate.version} hazır. Açıp "Güncelle"ye dokun.`);
   }
 }
 $('btn-update').addEventListener('click', async () => {

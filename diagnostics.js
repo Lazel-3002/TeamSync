@@ -84,7 +84,7 @@ function init(app, { settingsPath, effectiveHardwareAccel, loadedTarget } = {}) 
   const stamp = _ts().replace(/[: ]/g, '-').replace(/\./g, '_');
   _logPath = path.join(dir, `diag-${stamp}.log`);
 
-  _append(`TeamSync/KankaVoice TEŞHİS GÜNLÜĞÜ`);
+  _append(`SkyBuddi/KankaVoice TEŞHİS GÜNLÜĞÜ`);
   _append(`oluşturma: ${_ts()}`);
   _append(`bu dosya: ${_logPath}`);
 

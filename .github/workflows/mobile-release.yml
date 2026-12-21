@@ -95,7 +95,7 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
           VERSION="${{ steps.check.outputs.version }}"
-          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/TeamSync-Mobil-$VERSION.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/SkyBuddi-Mobil-$VERSION.apk"
 
       - name: Mobil release olarak yayınla
         if: steps.check.outputs.exists == 'false'
@@ -103,16 +103,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION="${{ steps.check.outputs.version }}"
-          gh release create "mobil-v$VERSION" "$RUNNER_TEMP/TeamSync-Mobil-$VERSION.apk" \
+          gh release create "mobil-v$VERSION" "$RUNNER_TEMP/SkyBuddi-Mobil-$VERSION.apk" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "$VERSION Mobil" --latest=false \
-            --notes "TeamSync telefon (Android) sürümü $VERSION. Kurulum: APK'yı telefona indir, aç; 'bilinmeyen kaynaklar' izni istenirse ver."
+            --notes "SkyBuddi telefon (Android) sürümü $VERSION. Kurulum: APK'yı telefona indir, aç; 'bilinmeyen kaynaklar' izni istenirse ver."
 
       - name: İndirme bağlantısını doğrula
         if: steps.check.outputs.exists == 'false'
         run: |
           VERSION="${{ steps.check.outputs.version }}"
-          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/mobil-v$VERSION/TeamSync-Mobil-$VERSION.apk"
+          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/mobil-v$VERSION/SkyBuddi-Mobil-$VERSION.apk"
           for i in 1 2 3 4 5 6; do
             CODE=$(curl -s -o /dev/null -I -L -w '%{http_code}' "$URL")
             [ "$CODE" = "200" ] && break

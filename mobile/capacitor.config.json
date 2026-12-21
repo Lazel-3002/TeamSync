@@ -1,6 +1,6 @@
 {
   "appId": "com.teamsync.mobile",
-  "appName": "TeamSync",
+  "appName": "SkyBuddi",
   "webDir": "dist",
   "android": {
     "allowMixedContent": false,

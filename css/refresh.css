@@ -102,8 +102,8 @@ body.shell-active #srv-rail {
   border-radius: 6px;
   color: var(--txt-main);
 }
-#srv-rail .rail-brand img { width: 24px; height: 24px; }
-#srv-rail .rail-brand::after { content: "TeamSync"; font-size: 19px; font-weight: 650; }
+#srv-rail .rail-brand img { width: 30px; height: 30px; }
+#srv-rail .rail-brand::after { content: "SkyBuddi"; font-size: 19px; font-weight: 650; }
 #srv-rail .rail-btn.rail-app {
   width: auto;
   height: 100%;
@@ -404,7 +404,7 @@ body[data-view="call"] #shell:has(.focus-mode) #shell-side { display: none; }
 
 /* Eski mor/Discord renk kalıntıları. Logo tek renkli: ekrandaki tek doygun renk oydu. */
 :is(.titlebar-icon img, #srv-rail .rail-brand img, #settings-modal .settings-profile img, .login-logo img, .login-card > img) {
-  filter: grayscale(1) brightness(1.3);
+  filter: none; /* SkyBuddi logosu her görünümde kendi moruyla durur */
 }
 .settings-test-button { background: var(--bg-hover); color: var(--txt-main); border: var(--border); box-shadow: none; }
 .settings-test-button:hover { background: var(--sh-active); }

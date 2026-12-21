@@ -3,7 +3,7 @@
 // QR içeriği web uygulamasının adresidir (GitHub Pages, docs/app/):
 //   https://lazel-3002.github.io/TeamSync/app/#join=<odaKimliği>
 // • Telefonun kendi kamerasıyla okutulur; ayrı bir QR okuyucu gerekmez.
-// • Android'de TeamSync uygulaması yüklüyse sayfa "Uygulamada aç" düğmesi
+// • Android'de SkyBuddi uygulaması yüklüyse sayfa "Uygulamada aç" düğmesi
 //   gösterir (teamsync://join/<oda>); yüklü değilse ya da iPhone'daysa oda
 //   doğrudan tarayıcıda açılır. Böylece tek bir kod herkes için çalışır.
 // QR yerelde üretilir (vendor/qrcode-generator.js), hiçbir sunucuya gitmez.
@@ -61,7 +61,7 @@
     wrap.querySelector('#room-qr-title').textContent = tr('roomQr.title', 'Telefondan katıl');
     wrap.querySelector('.room-qr-x').setAttribute('aria-label', tr('common.close', 'Kapat'));
     wrap.querySelector('.room-qr-code').innerHTML = qrSvg(link);
-    wrap.querySelector('.room-qr-desc').textContent = tr('roomQr.desc', 'Telefonun kamerasıyla bu kodu okut. TeamSync uygulaması yüklüyse onda, değilse tarayıcıda açılır.');
+    wrap.querySelector('.room-qr-desc').textContent = tr('roomQr.desc', 'Telefonun kamerasıyla bu kodu okut. SkyBuddi uygulaması yüklüyse onda, değilse tarayıcıda açılır.');
     wrap.querySelector('.room-qr-link code').textContent = link;
     wrap.querySelector('[data-qr="copy"]').textContent = tr('roomQr.copyLink', 'Bağlantıyı kopyala');
     wrap.addEventListener('click', e => {
