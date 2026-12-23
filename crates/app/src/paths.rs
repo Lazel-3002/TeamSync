@@ -8,7 +8,9 @@
 
 use crate::instance::{self, Claim};
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -104,16 +106,4 @@ impl Paths {
     pub fn for_test(base: &Path, user_data: &Path) -> Paths {
         Paths { base: base.into(), user_data: user_data.into(), second_instance: base != user_data, isolated: true }
     }
-}
-
-pub fn resource_dir(app: &tauri::AppHandle) -> PathBuf {
-    use tauri::Manager;
-    app.path()
-        .resource_dir()
-        .ok()
-        .filter(|p| p.join("resources").exists())
-        .unwrap_or_else(|| {
-            // Development: the repository root.
-            Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().to_path_buf()
-        })
 }

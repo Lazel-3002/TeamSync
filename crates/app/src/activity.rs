@@ -209,10 +209,10 @@ impl Detector {
     }
 }
 
-fn load_known(app: &AppHandle) -> (Vec<KnownGame>, Vec<String>) {
-    let file = paths::resource_dir(app).join("resources").join("activity").join("known-games.json");
-    let Ok(text) = std::fs::read_to_string(file) else { return (Vec::new(), Vec::new()) };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else { return (Vec::new(), Vec::new()) };
+fn load_known() -> (Vec<KnownGame>, Vec<String>) {
+    // Liste exe'nin içindedir; ayrı dosya olsaydı kurulum paketine girmezdi.
+    let text = include_str!("../../../resources/activity/known-games.json");
+    let Ok(v) = serde_json::from_str::<Value>(text) else { return (Vec::new(), Vec::new()) };
     let games = serde_json::from_value(v["games"].clone()).unwrap_or_default();
     let ignore = serde_json::from_value(v["ignore"].clone()).unwrap_or_default();
     (games, ignore)
@@ -460,7 +460,7 @@ pub fn init(app: AppHandle) {
         .ok()
         .and_then(|t| serde_json::from_str::<Index>(&t).ok())
         .filter(|i| i.version == INDEX_VERSION);
-    let (known, known_ignore) = load_known(&app);
+    let (known, known_ignore) = load_known();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
     let has_index = cached.is_some();
     let stale = cached.as_ref().is_none_or(|i| now_ms().saturating_sub(i.built_at) > INDEX_MAX_AGE_MS);
