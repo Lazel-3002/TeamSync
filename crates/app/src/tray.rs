@@ -9,7 +9,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let icon = Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
     TrayIconBuilder::with_id("main")
         .icon(icon)
-        .tooltip("TeamSync")
+        .tooltip("Kankord")
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click { rect, button_state: MouseButtonState::Up, .. } = event {

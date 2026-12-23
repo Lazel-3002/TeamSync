@@ -665,8 +665,9 @@ pub fn open_create_channel(sid: &str, kind: &str) {
     let private_html = if can_private {
         format!(
             r#"
-          <label class="srv-switch-row"><span><strong>🔒 {}</strong><small>{}</small></span><input type="checkbox" class="srv-ch-private" /></label>
+          <label class="srv-switch-row"><span><strong class="srv-inline-ico">{}<span>{}</span></strong><small>{}</small></span><input type="checkbox" class="srv-ch-private" /></label>
           <div class="srv-private-roles hidden">{}</div>"#,
+            ui::icon("lock", 14),
             esc(&t("servers.privateChannel")),
             esc(&t("servers.privateChannelDesc")),
             if roles.is_empty() {
@@ -685,7 +686,7 @@ pub fn open_create_channel(sid: &str, kind: &str) {
       <div class="srv-modal-body">
         <div class="srv-field-label">{}</div>
         <label class="srv-kind"><input type="radio" name="srv-kind" value="text" {} /><span class="srv-kind-icon">#</span><span><strong>{}</strong><small>{}</small></span></label>
-        <label class="srv-kind"><input type="radio" name="srv-kind" value="voice" {} /><span class="srv-kind-icon">🔊</span><span><strong>{}</strong><small>{}</small></span></label>
+        <label class="srv-kind"><input type="radio" name="srv-kind" value="voice" {} /><span class="srv-kind-icon">{}</span><span><strong>{}</strong><small>{}</small></span></label>
         <label class="srv-field"><span>{}</span><input type="text" class="srv-ch-name" maxlength="40" placeholder="{}" /></label>
         {private_html}
       </div>
@@ -700,6 +701,7 @@ pub fn open_create_channel(sid: &str, kind: &str) {
             esc(&t("servers.kindText")),
             esc(&t("servers.kindTextDesc")),
             if voice { "checked" } else { "" },
+            ui::icon("volume", 18),
             esc(&t("servers.kindVoice")),
             esc(&t("servers.kindVoiceDesc")),
             esc(&t("servers.channelName")),
@@ -813,14 +815,14 @@ pub fn open_channel_settings(sid: &str, ch_id: &str) {
     let m = modal(
         &format!(
             r#"{}
-      <div class="srv-modal-head srv-modal-head-left"><h2>{} {}</h2><p>{}</p></div>
+      <div class="srv-modal-head srv-modal-head-left"><h2 class="srv-inline-ico">{}<span>{}</span></h2><p>{}</p></div>
       <div class="srv-modal-body">
         <label class="srv-field"><span>{}</span><input type="text" class="srv-cs-name" maxlength="40" value="{}" /></label>
         {text_fields}
         {perms_html}
         <div class="srv-cs-move">
-          <button type="button" class="btn-sec btn-sm" data-move="up">↑ {}</button>
-          <button type="button" class="btn-sec btn-sm" data-move="down">↓ {}</button>
+          <button type="button" class="btn-sec btn-sm" data-move="up">{} {}</button>
+          <button type="button" class="btn-sec btn-sm" data-move="down">{} {}</button>
           <button type="button" class="btn-sec btn-sm is-danger" data-delete-ch>{}</button>
         </div>
       </div>
@@ -829,12 +831,14 @@ pub fn open_channel_settings(sid: &str, ch_id: &str) {
         <button type="button" class="btn-pri srv-cs-save">{}</button>
       </div>"#,
             close_btn(),
-            if ch0.kind == "voice" { "🔊" } else { "#" },
+            ui::icon(if ch0.kind == "voice" { "volume" } else { "hash" }, 20),
             esc(&ch0.name),
             esc(&t("servers.channelSettings")),
             esc(&t("servers.channelName")),
             esc(&ch0.name),
+            ui::icon("arrowUp", 14),
             esc(&t("servers.moveUp")),
+            ui::icon("arrowDown", 14),
             esc(&t("servers.moveDown")),
             esc(&t("servers.deleteChannel")),
             esc(&t("common.cancel")),
@@ -860,7 +864,7 @@ pub fn open_channel_settings(sid: &str, ch_id: &str) {
                         return ("@everyone".into(), String::new());
                     }
                     if let Some(f) = key.strip_prefix("u:") {
-                        return (format!("👤 {}", X::member_name(&sid, f)), String::new());
+                        return (X::member_name(&sid, f), String::new());
                     }
                     st.roles.get(key).map(|r| (r.name.clone(), r.color.clone())).unwrap_or_else(|| (key.to_string(), String::new()))
                 };
@@ -891,9 +895,9 @@ pub fn open_channel_settings(sid: &str, ch_id: &str) {
                                         _ => "servers.inherit",
                                     })),
                                     match v {
-                                        1 => "✓",
-                                        -1 => "✕",
-                                        _ => "/",
+                                        1 => ui::icon_stroke("check", 14, 2.5),
+                                        -1 => ui::icon_stroke("x", 14, 2.5),
+                                        _ => "/".into(),
                                     }
                                 )
                             })
@@ -917,9 +921,9 @@ pub fn open_channel_settings(sid: &str, ch_id: &str) {
                     .values()
                     .filter(|mm| !d.contains_key(&format!("u:{}", mm.fid)))
                     .take(100)
-                    .map(|p| format!(r#"<option value="u:{}">👤 {}</option>"#, esc(&p.fid), esc(&X::member_name(&sid, &p.fid))))
+                    .map(|p| format!(r#"<option value="u:{}">{}</option>"#, esc(&p.fid), esc(&X::member_name(&sid, &p.fid))))
                     .collect();
-                (format!("{head}{rows}"), format!(r#"<option value="">＋ {}</option>{addable}{people}"#, esc(&t("servers.addRoleOrMember"))))
+                (format!("{head}{rows}"), format!(r#"<option value="">{}</option>{addable}{people}"#, esc(&t("servers.addRoleOrMember"))))
             }) else {
                 return;
             };
@@ -1218,11 +1222,13 @@ fn roles_html(s: &mut Settings, st: &ServerState) -> String {
                 format!(
                     r#"
                 <div class="srv-role-actions">
-                  <button type="button" class="btn-sec btn-sm" data-role-move="up">↑ {}</button>
-                  <button type="button" class="btn-sec btn-sm" data-role-move="down">↓ {}</button>
+                  <button type="button" class="btn-sec btn-sm" data-role-move="up">{} {}</button>
+                  <button type="button" class="btn-sec btn-sm" data-role-move="down">{} {}</button>
                   <button type="button" class="btn-sec btn-sm is-danger" data-role-delete>{}</button>
                 </div>"#,
+                    ui::icon("arrowUp", 14),
                     esc(&t("servers.moveUp")),
+                    ui::icon("arrowDown", 14),
                     esc(&t("servers.moveDown")),
                     esc(&t("servers.deleteRole"))
                 )
@@ -1292,7 +1298,7 @@ fn members_html(s: &Settings, st: &ServerState) -> String {
                 ui::avatar_html(&Avatar { src: av.as_deref().filter(|a| !a.is_empty()), name: &name, seed: Some(&mm.fid), size: 36, ..Default::default() }),
                 if color.is_empty() { String::new() } else { format!(r#" style="color:{}""#, esc(&color)) },
                 esc(&name),
-                if mm.fid == st.owner { " 👑" } else { "" },
+                if mm.fid == st.owner { format!(r#" <span class="srv-owner-ico" title="{}">{}</span>"#, esc(&t("servers.owner")), ui::icon("crown", 13)) } else { String::new() },
                 esc(&mm.fid),
                 esc(&tv("servers.memberSince", &[("date", &date_str(mm.joined_at))])),
                 ss::member_roles(st, &mm.fid)

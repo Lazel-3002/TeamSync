@@ -5,9 +5,10 @@
 //! touched (no real install, no registry writes). Built with the NSIS that the
 //! Tauri bundler downloads (`cargo xtask dist` once).
 //!
-//! - a stand-in "Uninstall TeamSync.exe" logs its command line and deletes the
-//!   fake app files, like electron-builder's uninstaller run with `_?=`
-//! - a stand-in `teamsync.exe` writes `launched.txt` when started
+//! - a stand-in "Uninstall SkyBuddi.exe" (1.0.20) / "Uninstall TeamSync.exe" (up
+//!   to 1.0.19) logs its command line and deletes the fake app files, like
+//!   electron-builder's uninstaller run with `_?=`
+//! - a stand-in `TeamSync.exe` writes `launched.txt` when started
 //! - a harness runs NSIS_HOOK_PREINSTALL + NSIS_HOOK_POSTINSTALL
 
 use anyhow::{bail, ensure, Context, Result};
@@ -57,11 +58,11 @@ pub fn run(root: &Path) -> Result<()> {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
     let electron = dir.join("Programs").join("teamsync");
-    let fresh = dir.join("TeamSync");
+    let fresh = dir.join("Kankord");
     let log = dir.join("Programs").join("uninstall.log");
     let launched = fresh.join("launched.txt");
 
-    let uninstaller = dir.join("Uninstall TeamSync.exe");
+    let uninstaller = dir.join("fake-uninstaller.exe");
     compile(
         &nsis,
         &dir.join("fake-uninstaller.nsi"),
@@ -74,14 +75,16 @@ Section
   FileOpen $0 "$EXEDIR\..\uninstall.log" w
   FileWrite $0 $CMDLINE
   FileClose $0
+  IfFileExists "$EXEDIR\busy" done
   Delete "$EXEDIR\TeamSync.exe"
   RMDir /r "$EXEDIR\resources"
+  done:
 SectionEnd
 "#,
             win(&uninstaller)
         ),
     )?;
-    let app = dir.join("teamsync.exe");
+    let app = dir.join("fake-app.exe");
     compile(
         &nsis,
         &dir.join("fake-app.nsi"),
@@ -108,9 +111,10 @@ SectionEnd
 !addplugindir /x86-unicode "{plugins}"
 !include LogicLib.nsh
 !include FileFunc.nsh
-!define MAINBINARYNAME "teamsync"
+!define MAINBINARYNAME "TeamSync"
 !define TS_ELECTRON_DIR "{electron}"
 !define TS_ELECTRON_KEY "Software\TeamSync-installer-hooks-test\absent"
+!define TS_ELECTRON_INSTALL_KEY "Software\TeamSync-installer-hooks-test\absent2"
 !include "{hooks}"
 OutFile "{out}"
 InstallDir "{fresh}"
@@ -129,11 +133,11 @@ SectionEnd
         ),
     )?;
 
-    let fake_electron_install = || -> Result<()> {
+    let fake_electron_install = |name: &str| -> Result<()> {
         fs::create_dir_all(electron.join("resources"))?;
         fs::write(electron.join("TeamSync.exe"), b"electron")?;
         fs::write(electron.join("resources").join("app.asar"), b"asar")?;
-        fs::copy(&uninstaller, electron.join("Uninstall TeamSync.exe"))?;
+        fs::copy(&uninstaller, electron.join(format!("Uninstall {name}.exe")))?;
         Ok(())
     };
     let reset = || {
@@ -141,7 +145,7 @@ SectionEnd
         let _ = fs::remove_file(&log);
         let _ = fs::remove_dir_all(&fresh);
         let _ = fs::create_dir_all(&fresh);
-        let _ = fs::copy(&app, fresh.join("teamsync.exe"));
+        let _ = fs::copy(&app, fresh.join("TeamSync.exe"));
     };
     let run_harness = |args: &[String]| -> Result<()> {
         let st = Command::new(&harness).args(args).status()?;
@@ -150,15 +154,17 @@ SectionEnd
     };
 
     // 1) electron-updater's update of a 1.x install: "--updated /S --force-run".
-    reset();
-    fake_electron_install()?;
-    run_harness(&["--updated".into(), "/S".into(), "--force-run".into(), format!("/D={}", win(&fresh))])?;
-    let cmdline = fs::read_to_string(&log).context("the Electron uninstaller was not run")?;
     let want = format!("/S /currentuser _?={}", win(&electron));
-    ensure!(cmdline.contains(&want), "uninstaller command line {cmdline:?} lacks {want:?}");
-    ensure!(!electron.exists(), "the old install folder is still there");
-    ensure!(wait_for(&launched, 10), "the app was not started after --force-run");
-    eprintln!("  ok  1.x install removed (uninstaller: {want}), app started");
+    for name in ["SkyBuddi", "TeamSync"] {
+        reset();
+        fake_electron_install(name)?;
+        run_harness(&["--updated".into(), "/S".into(), "--force-run".into(), format!("/D={}", win(&fresh))])?;
+        let cmdline = fs::read_to_string(&log).with_context(|| format!("\"Uninstall {name}.exe\" was not run"))?;
+        ensure!(cmdline.contains(&want), "uninstaller command line {cmdline:?} lacks {want:?}");
+        ensure!(!electron.exists(), "the old install folder is still there");
+        ensure!(wait_for(&launched, 10), "the app was not started after --force-run");
+        eprintln!("  ok  1.x install removed (Uninstall {name}.exe {want}), app started");
+    }
 
     // 2) Fresh install: nothing to remove, no --force-run → app not started.
     reset();
@@ -170,13 +176,22 @@ SectionEnd
 
     // 3) Guard: never run the uninstaller of the folder being installed to.
     reset();
-    fake_electron_install()?;
+    fake_electron_install("SkyBuddi")?;
     run_harness(&["/S".into(), format!("/D={}", win(&electron))])?;
     ensure!(!log.exists(), "the uninstaller ran on the target folder itself");
-    ensure!(electron.join("Uninstall TeamSync.exe").exists(), "the target folder was emptied");
+    ensure!(electron.join("Uninstall SkyBuddi.exe").exists(), "the target folder was emptied");
     eprintln!("  ok  same folder: left alone");
 
+    // 4) Files in use: the old uninstaller stays, so it can be removed later.
+    reset();
+    fake_electron_install("SkyBuddi")?;
+    fs::write(electron.join("busy"), b"")?;
+    run_harness(&["/S".into(), format!("/D={}", win(&fresh))])?;
+    ensure!(log.exists(), "the uninstaller was not run");
+    ensure!(electron.join("Uninstall SkyBuddi.exe").exists(), "the uninstaller of a remaining install was deleted");
+    eprintln!("  ok  failed removal: the old uninstaller is kept");
+
     let _ = fs::remove_dir_all(&dir);
-    eprintln!("installer hooks: 3/3 scenarios passed");
+    eprintln!("installer hooks: 5/5 scenarios passed");
     Ok(())
 }

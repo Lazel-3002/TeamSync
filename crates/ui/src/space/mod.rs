@@ -2,6 +2,7 @@
 //! IndexedDB persistence, and their views (port of js/space + js/ui).
 
 pub mod crypto;
+pub mod dm_e2ee;
 pub mod store;
 pub mod groups;
 pub mod servers;

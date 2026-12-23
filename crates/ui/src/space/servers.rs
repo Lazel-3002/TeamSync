@@ -15,8 +15,10 @@ use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use teamsync_core::group_rules::{sync_since, SYNC_LEVELS};
 use teamsync_core::invite;
 use teamsync_core::server_state::{self as ss, p as P, Event as SsEvent, ServerState};
+use teamsync_core::server_sync::{chunk_events, control_ts, CHUNK_BYTES};
 use wasm_bindgen::JsValue;
 
 const HOST_HB: i32 = 10_000;
@@ -30,7 +32,11 @@ const SUB_TRIES: u32 = 3;
 const HOST_CAP: u32 = 100_000;
 const MEMBER_CAP: u32 = 20_000;
 const SKEW: f64 = 5.0 * 60.0 * 1000.0;
-const CHUNK_BYTES: usize = 38_000;
+const DAY: f64 = 86_400_000.0;
+/// Barındırıcı yokken ayrıldığım sunucu en çok bu kadar bekletilir.
+const LEAVE_TTL: f64 = 30.0 * DAY;
+/// Kaçırılan mesajlar için kanal başına en çok istek (200'er olay).
+const HIST_PAGES: u32 = 25;
 
 #[derive(Clone, Debug)]
 pub struct SubmitError {
@@ -79,10 +85,33 @@ pub struct VoiceEntry {
 
 #[derive(Clone)]
 struct MyVoice {
+    /// Bekleyen işler aynı katılımı görüyor mu.
+    token: u32,
+    /// Anahtar yenilendi, kanalın yeni odasına geçiliyor.
+    hopping: bool,
     ch: String,
     since: f64,
     room: Option<String>,
     last_state: String,
+}
+
+struct HistPage {
+    more: bool,
+    /// Gelen en eski olayın zamanı (sonraki sayfa buradan öncesini ister).
+    min: f64,
+}
+
+struct HistWait {
+    min: f64,
+    done: Box<dyn FnOnce(Option<HistPage>)>,
+}
+
+/// Süren barındırıcı eşitlemesi: fark kapanmadıkça pencere genişler.
+#[derive(Clone, Default)]
+struct HostSync {
+    from: String,
+    their_n: f64,
+    level: usize,
 }
 
 #[derive(Default)]
@@ -105,7 +134,16 @@ struct Rt {
     last_msg_at: HashMap<String, f64>,
     to_cache: HashMap<String, String>,
     hist_loaded: HashMap<String, (f64, bool)>,
-    hist_waiters: HashMap<String, Box<dyn FnOnce(bool)>>,
+    hist_waiters: HashMap<String, HistWait>,
+    /// Bu bağlantıda eksiği tamamlanmış kanallar (canlı akış artık yeterli).
+    caught: HashSet<String>,
+    catching: HashSet<String>,
+    /// Her yeniden aboneliğin numarası.
+    sub_gen: u32,
+    live_from: f64,
+    host_sync: HostSync,
+    met_hosts: HashSet<String>,
+    leave_busy: bool,
     count: u32,
     last: f64,
     ctl_sync_at: f64,
@@ -140,6 +178,9 @@ thread_local! {
     static PAIR_CACHE: RefCell<HashMap<String, JsValue>> = RefCell::new(HashMap::new());
     static PEEK_CACHE: RefCell<HashMap<String, (f64, Value)>> = RefCell::new(HashMap::new());
     static KREQ_SEEN: RefCell<HashMap<String, f64>> = RefCell::new(HashMap::new());
+    /// Aynı hesabın başka bilgisayarından gelen işareti kendiminkinden ayırır.
+    static DEVICE: String = rand_hex(4);
+    static NEXT_TOKEN: Cell<u32> = const { Cell::new(1) };
     static STARTED: Cell<bool> = const { Cell::new(false) };
     static STARTING: Cell<bool> = const { Cell::new(false) };
     static TIMERS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
@@ -171,7 +212,12 @@ fn sid_of(rt: &RtRef) -> String {
 }
 
 pub fn exists(sid: &str) -> bool {
-    get(sid).is_some()
+    get(sid).is_some_and(|r| !leaving(&r.borrow()))
+}
+
+/// Barındırıcı yokken ayrıldım: gizli tutulur, biri görününce olay gönderilir.
+fn leaving(rt: &Rt) -> bool {
+    rt.rec["leaving"].as_f64().unwrap_or(0.0) > 0.0
 }
 
 /// Read access to the derived state of a server.
@@ -235,20 +281,62 @@ fn peer_ek(rt: &Rt, fid: &str) -> Option<String> {
         .and_then(|st| st.members.get(fid).map(|m| m.ek.clone()).or_else(|| st.former.get(fid).map(|f| f.ek.clone())))
         .filter(|e| !e.is_empty())
         .or_else(|| rt.boot_keys.get(fid).cloned())
+        // Yedekten gelen kayıtta kontrol günlüğü yok: arkadaşsa anahtarı bellidir.
+        .or_else(|| rt.st.is_none().then(|| crypto::peer_keys(fid)).flatten().and_then(|k| k["ek"].as_str().map(str::to_string)))
+}
+
+/// Durum bilinmezken (yeni katılım, yedekten dönüş) barındırıcı sayılanlar.
+fn known_hosts(rt: &Rt) -> Vec<String> {
+    if let Some(st) = &rt.st {
+        return st.hosts.clone();
+    }
+    let mut v: Vec<String> = rt.rec["hostKeys"].as_object().into_iter().flatten().map(|(k, _)| k.clone()).collect();
+    for k in ["owner", "keyFrom"] {
+        if let Some(f) = rt.rec[k].as_str().filter(|f| valid_fid(f) && !v.iter().any(|x| x == f)) {
+            v.push(f.to_string());
+        }
+    }
+    v
+}
+
+fn host_iks(rt: &Rt, fid: &str) -> Vec<String> {
+    match &rt.st {
+        Some(st) => st.keys.get(fid).cloned().unwrap_or_default(),
+        None => rt.rec["hostKeys"][fid]["ik"].as_str().map(str::to_string).into_iter().chain(crypto::trusted_iks(fid)).collect(),
+    }
+}
+
+// Bu sunucunun durumunda kayıtlı olduğum anahtarlar (eski cihaz anahtarı ya da
+// hesap anahtarı): hangisi kayıtlıysa ve bu cihazdaysa o kullanılır; diğer
+// üyeler yalnızca onu tanır.
+fn my_ik(rt: &Rt) -> Option<String> {
+    rt.st.as_ref()?.members.get(&me()).map(|m| m.ik.clone()).filter(|k| crypto::holds(k))
+}
+fn my_ek(rt: &Rt) -> Option<String> {
+    rt.st.as_ref()?.members.get(&me()).map(|m| m.ek.clone()).filter(|k| crypto::holds(k))
+}
+
+async fn sign_rt(rt: &RtRef, obj: &Value) -> Option<String> {
+    let ik = my_ik(&rt.borrow());
+    match ik {
+        Some(ik) => crypto::sign_as(obj, &ik).await,
+        None => crypto::sign(obj).await,
+    }
 }
 
 async fn pair_key(rt: &RtRef, fid: &str) -> Result<JsValue, JsValue> {
-    let (ek, sid) = {
+    crypto::public_keys().await;
+    let (ek, mine, sid) = {
         let r = rt.borrow();
-        (peer_ek(&r, fid).ok_or("no-peer-key")?, r.rec["gid"].as_str().unwrap_or("").to_string())
+        (peer_ek(&r, fid).ok_or("no-peer-key")?, my_ek(&r).or_else(crypto::identity_ek).ok_or("no-identity")?, r.rec["gid"].as_str().unwrap_or("").to_string())
     };
-    let ck = format!("{sid}|{fid}|{ek}");
+    let ck = format!("{sid}|{fid}|{ek}|{mine}");
     if let Some(k) = PAIR_CACHE.with(|c| c.borrow().get(&ck).cloned()) {
         return Ok(k);
     }
     let mut pair = [me(), fid.to_string()];
     pair.sort();
-    let k = crypto::pair_key(&ek, &format!("srv-pair|{sid}"), &pair.join("|")).await?;
+    let k = crypto::pair_key_as(&mine, &ek, &format!("srv-pair|{sid}"), &pair.join("|")).await?;
     PAIR_CACHE.with(|c| c.borrow_mut().insert(ck, k.clone()));
     Ok(k)
 }
@@ -368,7 +456,8 @@ async fn activate(rec: Value) -> Result<RtRef, JsValue> {
             o
         }
         None => {
-            let rt = Rc::new(RefCell::new(Rt { rec, key: Some(key), topic: topic.clone(), to_mine, ..Default::default() }));
+            let boot_keys = rec["hostKeys"].as_object().into_iter().flatten().filter_map(|(f, k)| Some((f.clone(), k["ek"].as_str().filter(|k| ss::valid_key(k))?.to_string()))).collect();
+            let rt = Rc::new(RefCell::new(Rt { rec, key: Some(key), topic: topic.clone(), to_mine, boot_keys, live_from: dom::now(), ..Default::default() }));
             SERVERS.with(|s| s.borrow_mut().insert(sid.clone(), rt.clone()));
             let ctl = store::control_of(&sid, f64::NEG_INFINITY).await;
             let newest = store::events_of(&sid, f64::NEG_INFINITY, 1, true).await;
@@ -395,7 +484,13 @@ fn subscribe(rt: &RtRef) {
     c.subscribe(&t.ev, 1);
     c.subscribe(&t.eph, 0);
     c.subscribe(&t.to, 1);
-    rt.borrow_mut().subscribed_host = false;
+    {
+        let mut r = rt.borrow_mut();
+        r.subscribed_host = false;
+        // Bağlantı yokken kaçan mesajlar için kanallar yeniden taranır.
+        r.caught.clear();
+        r.sub_gen += 1;
+    }
     sync_host_role(rt);
     let r2 = rt.clone();
     dom::set_timeout((300.0 + js_sys::Math::random() * 700.0) as i32, move || {
@@ -504,40 +599,54 @@ async fn publish(rt: &RtRef, topic: &str, inner: &Value, qos1: bool) -> bool {
 
 async fn send_eph(rt: &RtRef, mut inner: Value) -> bool {
     inner["fid"] = json!(me());
+    // Barındırıcılar birbirinin (aynı hesap da olsa) işaretini ayırt etsin.
+    if matches!(inner["k"].as_str(), Some("hhb" | "probe" | "creq" | "hsreq")) && is_host_rt(&rt.borrow()) {
+        inner["dev"] = json!(DEVICE.with(|d| d.clone()));
+    }
     let t = topics(&rt.borrow()).eph;
     publish(rt, &t, &inner, false).await
 }
 
 async fn send_chunks(rt: &RtRef, fid: &str, k: &str, events: Vec<Value>, extra: Value) {
-    let msg = |events: Vec<Value>, done: bool| {
+    let msg = |events: &[Value], done: bool| {
         let mut m = json!({ "k": k, "events": events, "done": done });
-        if let Some(o) = extra.as_object() {
-            for (a, b) in o {
-                m[a] = b.clone();
-            }
+        for (a, b) in extra.as_object().into_iter().flatten() {
+            m[a] = b.clone();
         }
         m
     };
-    if events.is_empty() {
-        send_to(rt, fid, &msg(vec![], true)).await;
+    let mut parts = chunk_events(events, CHUNK_BYTES);
+    if parts.is_empty() {
+        send_to(rt, fid, &msg(&[], true)).await;
         return;
     }
-    let mut chunk = Vec::new();
-    let mut size = 0;
-    for e in events {
-        let len = e.to_string().len();
-        if len > CHUNK_BYTES {
-            continue;
+    while let Some(mut part) = parts.pop_front() {
+        let last = parts.is_empty();
+        if !send_to(rt, fid, &msg(&part, last)).await {
+            if client().is_none() {
+                return;
+            }
+            if part.len() > 1 {
+                let tail = part.split_off(part.len() / 2);
+                parts.push_front(tail);
+                parts.push_front(part);
+                continue;
+            }
+            // Kutuya sığmayan tek olay (ör. büyük simge) herkesin zaten
+            // görebildiği türdense tek kat şifreli ana konudan gider.
+            let open = part[0]["ch"].as_str().is_none_or(|c| !restricted(rt.borrow().st.as_ref(), c));
+            if open {
+                let t = topics(&rt.borrow()).ev;
+                publish(rt, &t, &json!({ "k": "ev", "r": part[0] }), true).await;
+            }
+            if last {
+                send_to(rt, fid, &msg(&[], true)).await;
+            }
         }
-        if size + len > CHUNK_BYTES && !chunk.is_empty() {
-            send_to(rt, fid, &msg(std::mem::take(&mut chunk), false)).await;
-            size = 0;
+        if !last {
             dom::sleep(60).await;
         }
-        chunk.push(e);
-        size += len;
     }
-    send_to(rt, fid, &msg(chunk, true)).await;
 }
 
 fn valid_shape(r: &Value) -> bool {
@@ -779,6 +888,9 @@ async fn ingest_messages(rt: &RtRef, mut recs: Vec<Value>, source: &str) -> Vec<
                 x.last = ts;
             }
             x.count += 1;
+            if x.caught.contains(&ch) && ts > num(&x.rec["full"][&ch]) {
+                x.rec["full"][&ch] = json!(ts);
+            }
         }
         if r["type"] == "msg" {
             {
@@ -788,7 +900,7 @@ async fn ingest_messages(rt: &RtRef, mut recs: Vec<Value>, source: &str) -> Vec<
                     x.last_msg_at.insert(key, ts);
                 }
             }
-            if author != me && source != "sync-old" {
+            if author != me && source != "sync-old" && !leaving(&rt.borrow()) {
                 crate::shell::typing::remote_stopped(&format!("srv:{sid}:{ch}"), &author);
                 let joined = st.members.get(&me).map(|m| m.joined_at).unwrap_or(0.0);
                 let read_at = rt.borrow().rec["readAt"][&ch].as_f64().unwrap_or(joined);
@@ -830,7 +942,7 @@ async fn ingest_messages(rt: &RtRef, mut recs: Vec<Value>, source: &str) -> Vec<
     if count > cap + 500 {
         let (r2, s2) = (rt.clone(), sid.clone());
         dom::spawn(async move {
-            let n = store::prune(&s2).await;
+            let n = store::prune(&s2, cap).await;
             let mut x = r2.borrow_mut();
             x.count = x.count.saturating_sub(n);
         });
@@ -852,6 +964,9 @@ fn rederive(rt: &RtRef, added: &[Value], source: &str) {
             x.rec["icon"] = json!(st.icon);
             x.rec["owner"] = json!(st.owner);
             x.rec["cn"] = json!(x.ctl.len());
+            // Yedekten dönen cihaz günlüğü ancak barındırıcı anahtarıyla alabilir.
+            let keys: serde_json::Map<String, Value> = st.hosts.iter().filter_map(|h| st.members.get(h)).map(|m| (m.fid.clone(), json!({ "ik": m.ik, "ek": m.ek }))).collect();
+            x.rec["hostKeys"] = Value::Object(keys);
         }
         if source != "load" {
             let r2 = rt.clone();
@@ -865,8 +980,9 @@ fn rederive(rt: &RtRef, added: &[Value], source: &str) {
         let fresh = source == "live" || source == "local";
         if let Some(mine) = st.former.get(&me) {
             let joined = rt.borrow().rec["joinedAt"].as_f64().unwrap_or(0.0);
-            if fresh && !st.members.contains_key(&me) && mine.left_at >= joined - SKEW && mine.reason != "leave" {
-                remove_local(rt, &mine.reason.clone());
+            // "leave": başka bilgisayarımdan ayrıldım.
+            if fresh && !st.members.contains_key(&me) && mine.left_at >= joined - SKEW {
+                remove_local(rt, if mine.reason == "leave" { "left" } else { &mine.reason });
                 return;
             }
         }
@@ -880,7 +996,7 @@ fn rederive(rt: &RtRef, added: &[Value], source: &str) {
     }
     if !prev_host && now_host && source != "load" {
         let r2 = rt.clone();
-        dom::set_timeout(1500, move || request_host_sync(&r2, 0.0, None));
+        dom::set_timeout(1500, move || request_host_sync(&r2, None, 0.0, SYNC_LEVELS - 1, true));
     }
     if now_host && source != "load" {
         schedule_directory(rt);
@@ -898,11 +1014,12 @@ pub async fn submit(sid: &str, ty: &str, body: Value, ch: Option<&str>) -> Resul
         return Err(SubmitError::new("offline"));
     }
     crypto::public_keys().await;
-    let mut ev = json!({ "id": util::uuid(), "gid": sid, "author": me(), "type": ty, "body": body, "ts": dom::now() as i64 });
+    let last = if ss::is_control(ty) { rt.borrow().st.as_ref().map_or(0.0, |s| s.last) } else { 0.0 };
+    let mut ev = json!({ "id": util::uuid(), "gid": sid, "author": me(), "type": ty, "body": body, "ts": control_ts(dom::now(), last, SKEW) });
     if let Some(c) = ch {
         ev["ch"] = json!(c);
     }
-    let sig = crypto::sign(&ev).await.ok_or_else(|| SubmitError::new("sig"))?;
+    let sig = sign_rt(&rt, &ev).await.ok_or_else(|| SubmitError::new("sig"))?;
     let mut r = ev;
     r["sig"] = json!(sig);
     if is_host_rt(&rt.borrow()) {
@@ -1072,7 +1189,7 @@ async fn host_accept(rt: &RtRef, r: Value, source: &str) -> Result<Value, Submit
         }
     }
     let at = dom::now() as i64;
-    let hs = crypto::sign(&json!({ "id": id, "a": r["sig"], "h": me(), "at": at })).await.ok_or_else(|| SubmitError::new("sig"))?;
+    let hs = sign_rt(rt, &json!({ "id": id, "a": r["sig"], "h": me(), "at": at })).await.ok_or_else(|| SubmitError::new("sig"))?;
     let mut rec = r.clone();
     rec["acc"] = json!({ "h": me(), "at": at, "hs": hs });
     ingest(rt, vec![rec.clone()], "local").await;
@@ -1189,10 +1306,96 @@ fn num(v: &Value) -> f64 {
     v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).unwrap_or(0.0)
 }
 
+/// Hesabım başka bir bilgisayarda da barındırıcı: iki kopya birbirini tamamlar.
+fn on_own_eph(rt: &RtRef, me: &str, m: &Value) {
+    let other = m["dev"].as_str().is_some_and(|d| DEVICE.with(|x| x != d));
+    if !other || !is_host_rt(&rt.borrow()) {
+        return;
+    }
+    let r2 = rt.clone();
+    let for_me = m["to"] == me;
+    match m["k"].as_str() {
+        Some("hhb") => {
+            let behind = {
+                let r = rt.borrow();
+                num(&m["cn"]) > r.ctl.len() as f64 || num(&m["clast"]) > r.st.as_ref().map_or(0.0, |s| s.last)
+            };
+            if behind {
+                request_ctl(rt, Some(me));
+            }
+            compare_host(rt, me, num(&m["n"]), num(&m["last"]));
+        }
+        Some("probe") => {
+            dom::set_timeout((100.0 + js_sys::Math::random() * 800.0) as i32, move || dom::spawn(async move { send_host_hb(&r2).await }));
+        }
+        Some("creq") if for_me => {
+            let me = me.to_string();
+            dom::spawn(async move { serve_ctl(&r2, &me).await });
+        }
+        Some("hsreq") if for_me => {
+            let (me, since) = (me.to_string(), num(&m["since"]));
+            dom::spawn(async move { serve_host_sync(&r2, &me, since).await });
+        }
+        _ => {}
+    }
+}
+
+/// Öbür barındırıcının sayıları benimkinden ilerideyse eksikler istenir. Bir
+/// barındırıcı bu oturumda ilk kez görüldüyse sayılar eşit olsa da son 24 saat
+/// karşılaştırılır (ikisi ayrı ayrı çevrimiçiyken farklı mesajlar almış olabilir).
+fn compare_host(rt: &RtRef, fid: &str, their_n: f64, their_last: f64) {
+    let level = {
+        let mut r = rt.borrow_mut();
+        let first = r.met_hosts.insert(fid.to_string());
+        let diff = (their_n - r.count as f64).max(0.0);
+        let known = num(&r.rec["hostGap"][fid]);
+        if diff < known {
+            r.rec["hostGap"][fid] = json!(diff);
+        }
+        if r.last == 0.0 && their_n > 0.0 {
+            Some(SYNC_LEVELS - 1)
+        } else if first && their_n > 0.0 {
+            Some(1)
+        } else if their_last > r.last || diff > known.min(diff) {
+            Some(0)
+        } else {
+            None
+        }
+    };
+    if let Some(level) = level {
+        request_host_sync(rt, Some(fid), their_n, level, false);
+    }
+}
+
+/// `hsres` bitti: hâlâ eksik varsa pencere genişler; tüm geçmişe bakıldığı
+/// hâlde kapanmayan fark not edilir, yalnızca büyürse yeniden sorulur.
+fn continue_host_sync(rt: &RtRef, from: &str) {
+    let next = {
+        let mut r = rt.borrow_mut();
+        let hs = r.host_sync.clone();
+        let missing = hs.their_n - r.count as f64;
+        if hs.from != from || missing <= num(&r.rec["hostGap"][from]) {
+            None
+        } else if hs.level + 1 < SYNC_LEVELS {
+            Some(HostSync { level: hs.level + 1, ..hs })
+        } else {
+            if !r.rec["hostGap"].is_object() {
+                r.rec["hostGap"] = json!({});
+            }
+            r.rec["hostGap"][from] = json!(missing);
+            None
+        }
+    };
+    if let Some(n) = next {
+        request_host_sync(rt, Some(&n.from), n.their_n, n.level, true);
+    }
+}
+
 fn on_eph(rt: &RtRef, m: &Value) {
     let Some(fid) = m["fid"].as_str().filter(|f| valid_fid(f)).map(str::to_string) else { return };
     let me = me();
     if fid == me {
+        on_own_eph(rt, &me, m);
         return;
     }
     let k = m["k"].as_str().unwrap_or("").to_string();
@@ -1240,10 +1443,10 @@ fn on_eph(rt: &RtRef, m: &Value) {
     }
     match k.as_str() {
         "hhb" => {
-            let (is_listed_host, ctl_len, st_last, host, count, last) = {
+            let (is_listed_host, ctl_len, st_last, host) = {
                 let r = rt.borrow();
-                let st = r.st.as_ref().unwrap();
-                (st.hosts.contains(&fid), r.ctl.len() as f64, st.last, is_host_rt(&r), r.count as f64, r.last)
+                let Some(st) = &r.st else { return };
+                (st.hosts.contains(&fid), r.ctl.len() as f64, st.last, is_host_rt(&r))
             };
             if !is_listed_host {
                 return;
@@ -1258,11 +1461,10 @@ fn on_eph(rt: &RtRef, m: &Value) {
                 request_ctl(rt, Some(&fid));
             }
             if host {
-                let (their_n, their_last) = (num(&m["n"]), num(&m["last"]));
-                if their_n > count + 2.0 || their_last > last + 2000.0 {
-                    let since = if their_n - count > 200.0 || last == 0.0 { 0.0 } else { last - 30.0 * 60.0 * 1000.0 };
-                    request_host_sync(rt, since, Some(&fid));
-                }
+                compare_host(rt, &fid, num(&m["n"]), num(&m["last"]));
+            }
+            if leaving(&rt.borrow()) {
+                finish_leave(rt);
             }
         }
         "probe" => {
@@ -1335,17 +1537,24 @@ async fn on_direct(rt: &RtRef, outer: &Value) {
         }
         "hres" | "hsres" => {
             let Some(list) = evs(&m) else { return };
+            let min = list.iter().filter_map(|e| e["ts"].as_f64()).fold(f64::INFINITY, f64::min);
+            let rid = m["rid"].as_str().unwrap_or("").to_string();
+            if let Some(w) = rt.borrow_mut().hist_waiters.get_mut(&rid) {
+                w.min = w.min.min(min);
+            }
             ingest(rt, list, "sync").await;
-            if m["k"] == "hres" && m["done"].as_bool().unwrap_or(false) {
-                if let Some(ch) = m["ch"].as_str() {
-                    let more = m["more"].as_bool().unwrap_or(false);
-                    rt.borrow_mut().hist_loaded.insert(ch.into(), (dom::now(), more));
-                    let w = m["rid"].as_str().and_then(|rid| rt.borrow_mut().hist_waiters.remove(rid));
-                    if let Some(w) = w {
-                        w(more);
-                    }
-                    emit("ts:server-history", json!({ "sid": sid, "ch": ch, "more": more }));
+            if !m["done"].as_bool().unwrap_or(false) {
+                return;
+            }
+            if m["k"] == "hsres" {
+                continue_host_sync(rt, outer["from"].as_str().unwrap_or(""));
+            } else if let Some(ch) = m["ch"].as_str() {
+                let more = m["more"].as_bool().unwrap_or(false);
+                let w = rt.borrow_mut().hist_waiters.remove(&rid);
+                if let Some(w) = w {
+                    (w.done)(Some(HistPage { more, min: w.min }));
                 }
+                emit("ts:server-history", json!({ "sid": sid, "ch": ch, "more": more }));
             }
         }
         "rej" => {
@@ -1394,6 +1603,9 @@ async fn send_member_hb(rt: &RtRef) {
     if is_host_rt(&rt.borrow()) {
         return send_host_hb(rt).await;
     }
+    if leaving(&rt.borrow()) {
+        return;
+    }
     if crate::shell::status::is_invisible() {
         send_eph(rt, json!({ "k": "hb", "hid": 1 })).await;
         return;
@@ -1415,7 +1627,7 @@ fn request_ctl(rt: &RtRef, host: Option<&str>) {
         }
         host.map(str::to_string).or_else(|| pick_host(&r))
     };
-    let Some(to) = to.filter(|t| *t != me()) else { return };
+    let Some(to) = to else { return };
     rt.borrow_mut().ctl_sync_at = now;
     let r2 = rt.clone();
     dom::spawn(async move {
@@ -1423,14 +1635,20 @@ fn request_ctl(rt: &RtRef, host: Option<&str>) {
     });
 }
 
-fn request_host_sync(rt: &RtRef, since: f64, host: Option<&str>) {
+/// `force`: 30 sn'lik aralığı beklemez (pencere genişletme, yeni barındırıcı).
+fn request_host_sync(rt: &RtRef, host: Option<&str>, their_n: f64, level: usize, force: bool) {
     let now = dom::now();
-    if now - rt.borrow().host_sync_at < 30_000.0 {
+    if !force && now - rt.borrow().host_sync_at < 30_000.0 {
         return;
     }
     let to = host.map(str::to_string).or_else(|| pick_host(&rt.borrow()));
-    let Some(to) = to.filter(|t| *t != me()) else { return };
-    rt.borrow_mut().host_sync_at = now;
+    let Some(to) = to else { return };
+    let since = {
+        let mut r = rt.borrow_mut();
+        r.host_sync_at = now;
+        r.host_sync = HostSync { from: to.clone(), their_n, level };
+        sync_since(r.last, level)
+    };
     let r2 = rt.clone();
     dom::spawn(async move {
         send_eph(&r2, json!({ "k": "hsreq", "to": to, "since": since })).await;
@@ -1479,17 +1697,70 @@ pub async fn open_channel(sid: &str, ch: &str) {
     if is_host_rt(&rt.borrow()) {
         return;
     }
-    if rt.borrow().hist_loaded.get(ch).is_some_and(|(at, _)| dom::now() - at < 60_000.0) {
-        return;
-    }
-    let newest = store::channel_events(sid, ch, f64::INFINITY, f64::NEG_INFINITY, 1, true).await;
-    let opts = match newest.first().and_then(|e| e["ts"].as_f64()) {
-        Some(ts) => json!({ "after": ts - 60_000.0, "limit": 150 }),
-        None => json!({ "limit": 100 }),
+    let fresh = {
+        let r = rt.borrow();
+        r.caught.contains(ch) && r.hist_loaded.get(ch).is_some_and(|(at, _)| dom::now() - at < 60_000.0)
     };
-    request_history(&rt, ch, opts).await;
+    if !fresh && rt.borrow_mut().catching.insert(ch.to_string()) {
+        catch_up(&rt, sid, ch).await;
+        rt.borrow_mut().catching.remove(ch);
+    }
 }
 
+/// Kanalın eksiksiz bilindiği an: kayıtlıysa o; eski kayıtlarda bu oturumdan
+/// önceki en yeni mesaj (az önce gelen canlı mesaj boşluğu gizlemesin).
+async fn complete_until(rt: &RtRef, sid: &str, ch: &str) -> Option<f64> {
+    let (full, live_from) = {
+        let r = rt.borrow();
+        (num(&r.rec["full"][ch]), r.live_from)
+    };
+    if full > 0.0 {
+        return Some(full);
+    }
+    store::channel_events(sid, ch, live_from, f64::NEG_INFINITY, 1, true).await.first().and_then(|e| e["ts"].as_f64())
+}
+
+/// Uygulama kapalıyken yazılanları, bilinen son ana ulaşana dek sayfa sayfa alır.
+async fn catch_up(rt: &RtRef, sid: &str, ch: &str) {
+    let gen = rt.borrow().sub_gen;
+    let from = complete_until(rt, sid, ch).await;
+    let mut before: Option<f64> = None;
+    let mut more = false;
+    for _ in 0..HIST_PAGES {
+        let mut o = match from {
+            Some(ts) => json!({ "after": ts - 60_000.0, "limit": 200 }),
+            None => json!({ "limit": 100 }),
+        };
+        if let Some(b) = before {
+            o["before"] = json!(b);
+        }
+        let Some(page) = request_history(rt, ch, o).await else { return };
+        more = page.more;
+        let next = page.min + 1.0;
+        if from.is_none() || !page.more || !next.is_finite() || before.is_some_and(|b| next >= b) {
+            break;
+        }
+        before = Some(next);
+    }
+    let newest = store::channel_events(sid, ch, f64::INFINITY, f64::NEG_INFINITY, 1, true).await.first().and_then(|e| e["ts"].as_f64());
+    {
+        let mut r = rt.borrow_mut();
+        // `after` ile sorulduysa yanıt daha eskisi hakkında bir şey söylemez.
+        let older = if from.is_none() { more } else { r.hist_loaded.get(ch).is_none_or(|h| h.1) };
+        r.hist_loaded.insert(ch.to_string(), (dom::now(), older));
+        if r.sub_gen != gen {
+            return;
+        }
+        r.caught.insert(ch.to_string());
+        if !r.rec["full"].is_object() {
+            r.rec["full"] = json!({});
+        }
+        r.rec["full"][ch] = json!(newest.unwrap_or_else(|| dom::now() - SKEW));
+    }
+    save_rec(rt).await;
+}
+
+/// Barındırıcıdan daha eski mesajlar; barındırıcının kendisinde hepsi zaten var.
 pub async fn load_older(sid: &str, ch: &str) -> bool {
     let Some(rt) = get(sid) else { return false };
     if is_host_rt(&rt.borrow()) {
@@ -1497,28 +1768,21 @@ pub async fn load_older(sid: &str, ch: &str) -> bool {
     }
     let oldest = store::channel_events(sid, ch, f64::INFINITY, f64::NEG_INFINITY, 1, false).await;
     let Some(ts) = oldest.first().and_then(|e| e["ts"].as_f64()) else { return false };
-    request_history(&rt, ch, json!({ "before": ts, "limit": 60 })).await
+    let Some(page) = request_history(&rt, ch, json!({ "before": ts, "limit": 60 })).await else { return false };
+    rt.borrow_mut().hist_loaded.insert(ch.to_string(), (dom::now(), page.more));
+    page.more
 }
 
-async fn request_history(rt: &RtRef, ch: &str, opts: Value) -> bool {
-    let Some(to) = pick_host(&rt.borrow()) else { return false };
+async fn request_history(rt: &RtRef, ch: &str, opts: Value) -> Option<HistPage> {
+    let to = pick_host(&rt.borrow())?;
     let rid = rand_hex(6);
-    let (tx, rx) = crate::modals::futures_oneshot::<bool>();
-    let tx = Rc::new(RefCell::new(Some(tx)));
-    let t2 = tx.clone();
-    rt.borrow_mut().hist_waiters.insert(
-        rid.clone(),
-        Box::new(move |more| {
-            if let Some(f) = t2.borrow_mut().take() {
-                f(more)
-            }
-        }),
-    );
+    let (tx, rx) = crate::modals::futures_oneshot::<Option<HistPage>>();
+    rt.borrow_mut().hist_waiters.insert(rid.clone(), HistWait { min: f64::INFINITY, done: Box::new(tx) });
     let (r2, rid2) = (rt.clone(), rid.clone());
     dom::set_timeout(8000, move || {
-        r2.borrow_mut().hist_waiters.remove(&rid2);
-        if let Some(f) = tx.borrow_mut().take() {
-            f(false)
+        let w = r2.borrow_mut().hist_waiters.remove(&rid2);
+        if let Some(w) = w {
+            (w.done)(None);
         }
     });
     let mut m = json!({ "k": "hreq", "to": to, "ch": ch, "rid": rid });
@@ -1526,26 +1790,38 @@ async fn request_history(rt: &RtRef, ch: &str, opts: Value) -> bool {
         m[k] = v;
     }
     send_eph(rt, m).await;
-    rx.await.unwrap_or(false)
+    rx.await.flatten()
 }
 
 fn schedule_rotate(rt: &RtRef) {
     dom::clear_timeout(rt.borrow().rotate_timer);
+    let epoch = rt.borrow().rec["epoch"].as_i64().unwrap_or(1);
     let r2 = rt.clone();
-    let t = dom::set_timeout(1500, move || dom::spawn(async move { rotate_key(&r2).await }));
+    let t = dom::set_timeout(1500, move || dom::spawn(async move { rotate_key(&r2, epoch).await }));
     rt.borrow_mut().rotate_timer = t;
 }
 
-async fn rotate_key(rt: &RtRef) {
-    if !is_host_rt(&rt.borrow()) {
+/// `expect`: zamanlandığı dönem. Hesap kimliği varsa anahtar türetilir: aynı
+/// hesabın iki bilgisayarı aynı anda yenilese de aynı anahtar çıkar.
+async fn rotate_key(rt: &RtRef, expect: i64) {
+    let (host, sid, cur, old_key, by_me) = {
+        let r = rt.borrow();
+        (is_host_rt(&r), r.rec["gid"].as_str().unwrap_or("").to_string(), r.rec["epoch"].as_i64().unwrap_or(1), r.rec["key"].as_str().unwrap_or("").to_string(), r.rec["keyFrom"] == me().as_str())
+    };
+    if !host || rt.borrow().removed || (cur != expect && by_me) {
         return;
     }
-    let epoch = rt.borrow().rec["epoch"].as_i64().unwrap_or(1) + 1;
+    let epoch = cur + 1;
+    let label = format!("ts-server-key-v1|{sid}|{epoch}|{}", crypto::hmac_hex(&old_key, "rotate"));
+    let next = crypto::self_secret(&label).await.unwrap_or_else(crypto::new_group_key);
     send_eph(rt, json!({ "k": "rekey", "epoch": epoch })).await;
     dom::sleep(200).await;
     let rec = {
         let mut r = rt.borrow_mut();
-        r.rec["key"] = json!(crypto::new_group_key());
+        if r.rec["epoch"].as_i64().unwrap_or(1) != cur {
+            return;
+        }
+        r.rec["key"] = json!(next);
         r.rec["epoch"] = json!(epoch);
         r.rec["keyFrom"] = json!(me());
         r.rec.clone()
@@ -1553,19 +1829,23 @@ async fn rotate_key(rt: &RtRef) {
     save_rec(rt).await;
     let _ = activate(rec).await;
     let now = dom::now();
-    let targets: Vec<String> = {
+    // Kendi konum da: hesabım başka bir bilgisayarda da açık olabilir.
+    let mut targets = vec![me()];
+    {
         let r = rt.borrow();
-        r.members_seen.iter().filter(|(fid, v)| now - v.at < MEMBER_STALE && r.st.as_ref().is_some_and(|s| s.members.contains_key(*fid))).map(|(k, _)| k.clone()).collect()
-    };
+        targets.extend(r.members_seen.iter().filter(|(fid, v)| now - v.at < MEMBER_STALE && r.st.as_ref().is_some_and(|s| s.members.contains_key(*fid))).map(|(k, _)| k.clone()));
+    }
     for fid in targets {
         send_key(rt, &fid).await;
         dom::sleep(40).await;
     }
-    emit("ts:server", json!({ "sid": sid_of(rt), "rekey": true }));
+    emit("ts:server", json!({ "sid": sid, "rekey": true }));
 }
 
 async fn send_key(rt: &RtRef, fid: &str) {
-    let Some(c) = client() else { return };
+    if client().is_none() {
+        return;
+    }
     let (ek, secret, sid, epoch) = {
         let r = rt.borrow();
         let Some(ek) = r.st.as_ref().and_then(|s| s.members.get(fid)).map(|m| m.ek.clone()).filter(|e| !e.is_empty()) else { return };
@@ -1573,33 +1853,53 @@ async fn send_key(rt: &RtRef, fid: &str) {
     };
     let Ok(wrapped) = crypto::wrap_for(&ek, &secret, &sid, "srv-key").await else { return };
     let mut payload = json!({ "type": "srv_key", "fromId": me(), "sid": sid, "epoch": epoch, "wrapped": wrapped, "ts": dom::now() as i64 });
-    let Some(sig) = crypto::sign(&payload).await else { return };
+    let Some(sig) = sign_rt(rt, &payload).await else { return };
     payload["sig"] = json!(sig);
-    c.publish(&format!("teamsync/user/{fid}/events"), &payload.to_string(), PubOpts::QOS1);
+    state::publish_user_event(fid, &payload, true);
 }
 
 async fn request_key(rt: &RtRef, urgent: bool) {
-    let Some(c) = client() else { return };
+    if client().is_none() {
+        return;
+    }
     let now = dom::now();
-    let (hosts, sid, epoch) = {
+    let me = me();
+    let (hosts, sid, epoch, key_from) = {
         let r = rt.borrow();
-        let Some(st) = &r.st else { return };
-        if is_host_rt(&r) && !urgent {
-            return;
-        }
         if now - r.key_req_at < if urgent { 5000.0 } else { 120_000.0 } {
             return;
         }
-        (st.hosts.clone(), r.rec["gid"].as_str().unwrap_or("").to_string(), r.rec["epoch"].clone())
+        let hosts: Vec<String> = known_hosts(&r).into_iter().filter(|h| *h != me).collect();
+        (hosts, r.rec["gid"].as_str().unwrap_or("").to_string(), r.rec["epoch"].clone(), r.rec["keyFrom"].clone())
     };
-    rt.borrow_mut().key_req_at = now;
-    let mut payload = json!({ "type": "srv_kreq", "fromId": me(), "sid": sid, "epoch": epoch, "ts": now as i64 });
-    let Some(sig) = crypto::sign(&payload).await else { return };
-    payload["sig"] = json!(sig);
-    let me = me();
-    for h in hosts.into_iter().filter(|h| *h != me) {
-        c.publish(&format!("teamsync/user/{h}/events"), &payload.to_string(), PubOpts::QOS1);
+    if hosts.is_empty() {
+        return;
     }
+    rt.borrow_mut().key_req_at = now;
+    // `kf`: aynı dönemde iki barındırıcı ayrı ayrı anahtar yenilediyse ayırt edilir.
+    let mut payload = json!({ "type": "srv_kreq", "fromId": me, "sid": sid, "epoch": epoch, "kf": key_from, "ts": now as i64 });
+    let Some(sig) = sign_rt(rt, &payload).await else { return };
+    payload["sig"] = json!(sig);
+    for h in hosts {
+        state::publish_user_event(&h, &payload, true);
+    }
+}
+
+/// Barındırıcıyı duymuyorsam anahtar ben yokken değişmiş olabilir. Bu, tek
+/// başına kalmış barındırıcı için de geçerlidir.
+fn ask_key_if_alone(rt: &RtRef) {
+    let alone = {
+        let r = rt.borrow();
+        if is_host_rt(&r) { pick_host(&r).is_none() } else { !is_online_rt(&r) }
+    };
+    if alone {
+        let r2 = rt.clone();
+        dom::spawn(async move { request_key(&r2, false).await });
+    }
+}
+
+fn ask_keys_soon() {
+    dom::set_timeout(6000, || all().iter().for_each(ask_key_if_alone));
 }
 
 pub fn on_personal_event(data: &Value) {
@@ -1615,16 +1915,20 @@ async fn personal_event(data: Value) {
         return;
     }
     let Some(rt) = get(&sid) else { return };
-    let Some(st) = rt.borrow().st.clone() else { return };
+    let (st, from_host, host_keys) = {
+        let r = rt.borrow();
+        let host = known_hosts(&r).contains(&from) && r.st.as_ref().is_none_or(|s| s.members.contains_key(&from));
+        (r.st.clone(), host, host_iks(&r, &from))
+    };
     let mut unsigned = data.clone();
     let sig = unsigned.as_object_mut().and_then(|o| o.remove("sig")).and_then(|s| s.as_str().map(str::to_string));
     let Some(sig) = sig else { return };
     if (dom::now() - num(&data["ts"])).abs() > SKEW {
         return;
     }
-    let keys = |fid: &str| st.keys.get(fid).cloned().unwrap_or_default();
     match data["type"].as_str() {
         Some("srv_kreq") => {
+            let Some(st) = st else { return };
             if !is_host_rt(&rt.borrow()) {
                 return;
             }
@@ -1638,24 +1942,26 @@ async fn personal_event(data: Value) {
                 s.insert(k, now);
                 false
             });
-            if recent || !verify_any(&keys(&from), &unsigned, &sig).await {
+            if recent || !verify_any(&host_keys, &unsigned, &sig).await {
                 return;
             }
             if st.members.contains_key(&from) {
-                if num(&data["epoch"]) < rt.borrow().rec["epoch"].as_f64().unwrap_or(1.0) {
+                let (theirs, mine) = (num(&data["epoch"]), rt.borrow().rec["epoch"].as_f64().unwrap_or(1.0));
+                if theirs < mine || (theirs == mine && data["kf"].as_str().is_some_and(|kf| me().as_str() < kf)) {
                     send_key(&rt, &from).await;
                 }
             } else if let Some(f) = st.former.get(&from).filter(|f| f.reason != "leave") {
-                let Some(c) = client() else { return };
                 let mut gone = json!({ "type": "srv_gone", "fromId": me(), "sid": sid, "fid": from, "reason": f.reason, "ts": dom::now() as i64 });
-                let Some(s) = crypto::sign(&gone).await else { return };
+                let Some(s) = sign_rt(&rt, &gone).await else { return };
                 gone["sig"] = json!(s);
-                c.publish(&format!("teamsync/user/{from}/events"), &gone.to_string(), PubOpts::QOS1);
+                state::publish_user_event(&from, &gone, true);
             }
         }
         Some("srv_key") => {
             let Some(epoch) = data["epoch"].as_i64() else { return };
-            if !st.ever_hosts.contains(&from) {
+            // Yalnızca ŞU ANKİ barındırıcılar anahtar dağıtabilir: atılmış eski biri
+            // yüksek dönemli anahtarla sonraki trafiği okuyabilirdi.
+            if !from_host {
                 return;
             }
             let (cur, key_from) = {
@@ -1666,7 +1972,7 @@ async fn personal_event(data: Value) {
             if epoch < cur || (epoch == cur && !same_better) {
                 return;
             }
-            if !verify_any(&keys(&from), &unsigned, &sig).await {
+            if !verify_any(&host_keys, &unsigned, &sig).await {
                 return;
             }
             let Ok(text) = crypto::unwrap(&data["wrapped"], &sid, "srv-key").await else { return };
@@ -1686,7 +1992,7 @@ async fn personal_event(data: Value) {
             emit("ts:server", json!({ "sid": sid, "rekey": true }));
         }
         Some("srv_gone") => {
-            if data["fid"] != me().as_str() || !st.hosts.contains(&from) || !verify_any(&keys(&from), &unsigned, &sig).await {
+            if data["fid"] != me().as_str() || !from_host || !verify_any(&host_keys, &unsigned, &sig).await {
                 return;
             }
             remove_local(&rt, if data["reason"] == "ban" { "ban" } else { "kick" });
@@ -1749,6 +2055,8 @@ async fn on_invite(topic: &str, text: String) {
             }
             let mut card = server_card(&rt.borrow());
             card["k"] = json!("info");
+            // Katılanın saati biraz geriyse katılma olayı davetten önceye düşmesin.
+            card["last"] = json!(rt.borrow().st.as_ref().map_or(0.0, |s| s.last));
             card["exp"] = json!(rt.borrow().st.as_ref().and_then(|s| s.invites.get(&entry.code)).map(|i| i.exp).unwrap_or(0.0));
             reply(card).await;
         }
@@ -1779,7 +2087,10 @@ async fn on_invite(topic: &str, text: String) {
                 json!({ "key": r.rec["key"], "epoch": r.rec["epoch"] }).to_string()
             };
             let Ok(wrapped) = crypto::wrap_for(ek, &secret, &sid, "srv-join").await else { return };
-            let hek = crypto::public_keys().await.map(|k| k["ek"].clone()).unwrap_or(Value::Null);
+            let hek = match my_ek(&rt.borrow()) {
+                Some(k) => json!(k),
+                None => json!(crypto::identity_ek()),
+            };
             let mut card = server_card(&rt.borrow());
             card["k"] = json!("ok");
             card["epoch"] = rt.borrow().rec["epoch"].clone();
@@ -1870,11 +2181,16 @@ pub async fn join_with_invite(input: &str) -> Result<String, SubmitError> {
     let keys = crypto::public_keys().await.ok_or_else(|| SubmitError::new("key"))?;
     let info = peek_invite(&code).await?;
     let sid = info["sid"].as_str().unwrap_or("").to_string();
-    if get(&sid).is_some_and(|r| is_member_rt(&r.borrow())) {
+    if let Some(rt) = get(&sid).filter(|r| is_member_rt(&r.borrow())) {
+        if leaving(&rt.borrow()) {
+            rt.borrow_mut().rec["leaving"] = Value::Null;
+            save_rec(&rt).await;
+            emit("ts:servers", json!({ "sid": sid }));
+        }
         return Ok(sid);
     }
     let name = ss::clean_name(&json!(if state::my_name().is_empty() { me() } else { state::my_name() }), 40);
-    let ev = json!({ "id": util::uuid(), "gid": sid, "author": me(), "type": "member.join", "body": { "name": name, "ik": keys["ik"], "ek": keys["ek"], "inv": code }, "ts": dom::now() as i64 });
+    let ev = json!({ "id": util::uuid(), "gid": sid, "author": me(), "type": "member.join", "body": { "name": name, "ik": keys["ik"], "ek": keys["ek"], "inv": code }, "ts": control_ts(dom::now(), num(&info["last"]), SKEW) });
     let sig = crypto::sign(&ev).await.ok_or_else(|| SubmitError::new("key"))?;
     let mut signed = ev.clone();
     signed["sig"] = json!(sig);
@@ -1889,18 +2205,20 @@ pub async fn join_with_invite(input: &str) -> Result<String, SubmitError> {
     let order = get(&sid).and_then(|r| r.borrow().rec["order"].as_f64()).unwrap_or_else(dom::now);
     let icon = info["icon"].as_str().filter(|i| ss::valid_icon(i)).unwrap_or("");
     let host = res["host"].as_str().unwrap_or("").to_string();
+    let hek = res["hek"].as_str().filter(|k| ss::valid_key(k)).unwrap_or("").to_string();
     let rec = json!({
         "gid": sid, "kind": "server", "key": key_info["key"], "epoch": key_info["epoch"], "keyFrom": host,
         "genesis": info["genesis"], "owner": info["owner"], "name": ss::clean_name(&info["name"], 60), "icon": icon,
         "createdAt": dom::now(), "joinedAt": ev["ts"].as_f64().unwrap_or(0.0) - 1000.0,
-        "unread": {}, "mentions": {}, "readAt": {}, "lastCh": null, "order": order
+        "unread": {}, "mentions": {}, "readAt": {}, "lastCh": null, "order": order,
+        "hostKeys": if hek.is_empty() { json!({}) } else { json!({ &host: { "ek": hek } }) }
     });
     store::put_space(&rec).await.map_err(|_| SubmitError::new("storage"))?;
     let rt = activate(rec).await.map_err(|_| SubmitError::new("key"))?;
     {
         let mut r = rt.borrow_mut();
-        if let Some(hek) = res["hek"].as_str().filter(|k| ss::valid_key(k)) {
-            r.boot_keys.insert(host.clone(), hek.into());
+        if !hek.is_empty() {
+            r.boot_keys.insert(host.clone(), hek);
         }
         r.hosts_seen.insert(host.clone(), HostSeen { at: dom::now() });
         r.ctl_sync_at = 0.0;
@@ -1938,12 +2256,13 @@ async fn publish_directory(rt: &RtRef) {
         return;
     };
     let Some(keys) = crypto::public_keys().await else { return };
+    let ik = my_ik(&rt.borrow()).map(|k| json!(k)).unwrap_or_else(|| keys["ik"].clone());
     let icon = card["icon"].as_str().filter(|i| i.len() <= 16_000).unwrap_or("");
     let mut beacon = json!({
         "v": 1, "name": card["name"], "desc": card["desc"], "icon": icon, "members": card["members"], "online": card["online"],
-        "code": code, "at": dom::now() as i64, "h": me(), "ik": keys["ik"]
+        "code": code, "at": dom::now() as i64, "h": me(), "ik": ik
     });
-    let Some(sig) = crypto::sign(&beacon).await else { return };
+    let Some(sig) = sign_rt(rt, &beacon).await else { return };
     beacon["sig"] = json!(sig);
     c.publish(&topic, &beacon.to_string(), PubOpts { qos: 1, retain: true });
     rt.borrow_mut().rec["dirPublished"] = json!(true);
@@ -1988,7 +2307,7 @@ pub async fn discover() -> Result<Vec<Value>, SubmitError> {
     dom::sleep(3500).await;
     c.unsubscribe("teamsync/dir/v1/+");
     let list: Vec<Value> = DIR.with(|d| d.borrow_mut().take()).map(|m| m.into_values().collect()).unwrap_or_default();
-    let mine: HashSet<String> = all().iter().filter_map(|r| r.borrow().rec["name"].as_str().map(str::to_string)).collect();
+    let mine: HashSet<String> = all().iter().filter(|r| !leaving(&r.borrow())).filter_map(|r| r.borrow().rec["name"].as_str().map(str::to_string)).collect();
     let mut list: Vec<Value> = list
         .into_iter()
         .map(|mut x| {
@@ -2050,11 +2369,70 @@ fn my_voice_state() -> (bool, bool, bool) {
     state::with(|s| (!s.mic_enabled || !s.self_mic_on || s.deafened, s.deafened, s.screen_stream.is_some() || s.is_sharing))
 }
 
+fn with_voice(rt: &RtRef, token: u32, f: impl FnOnce(&mut MyVoice)) -> bool {
+    match rt.borrow_mut().my_voice.as_mut().filter(|m| m.token == token) {
+        Some(m) => {
+            f(m);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Kanaldaki kaydım silinir ve ötekilere söylenir: kanal değiştirince ya da giriş
+/// yarıda kalınca adım eski kanalda görünmeye devam etmesin.
+async fn drop_voice(rt: &RtRef, ch: &str) {
+    if let Some(map) = rt.borrow_mut().voice.get_mut(ch) {
+        map.remove(&me());
+    }
+    send_eph(rt, json!({ "k": "vcl", "ch": ch })).await;
+    emit("ts:server-voice", json!({ "sid": sid_of(rt) }));
+}
+
+/// Biri atılınca anahtar, onunla da ses kanalının odası değişir: kanaldaki
+/// herkes yeni odaya geçer, atılan kişi yeni anahtarı bilmediği için dışarıda kalır.
+async fn hop_voice(rt: RtRef, token: u32) {
+    let mut start = false;
+    with_voice(&rt, token, |m| start = !std::mem::replace(&mut m.hopping, true));
+    if !start {
+        return;
+    }
+    state::with_mut(|s| s.room_hopping = true);
+    let sid = sid_of(&rt);
+    let (ch, room) = rt.borrow().my_voice.as_ref().map(|m| (m.ch.clone(), m.room.clone())).unwrap_or_default();
+    let mut failed = false;
+    if let Some((id, pw)) = voice_room(&sid, &ch).filter(|(id, _)| Some(id) != room.as_ref()) {
+        with_voice(&rt, token, |m| m.room = None);
+        crate::room::disconnect_app();
+        dom::sleep(400).await;
+        if with_voice(&rt, token, |m| m.room = Some(id.clone())) {
+            state::with_mut(|s| s.is_joining = false);
+            failed = !crate::room::start_app(voice_options(&rt, &ch, id, pw), None).await;
+        }
+    }
+    if with_voice(&rt, token, |m| m.hopping = false) && failed {
+        rt.borrow_mut().my_voice = None;
+        drop_voice(&rt, &ch).await;
+    }
+    dom::set_timeout(0, || state::with_mut(|s| s.room_hopping = false));
+}
+
+fn voice_options(rt: &RtRef, ch: &str, id: String, pw: String) -> crate::room::StartOptions {
+    let r = rt.borrow();
+    let (server, channel) = r.st.as_ref().map(|s| (s.name.clone(), s.channels.get(ch).map(|c| c.name.clone()).unwrap_or_default())).unwrap_or_default();
+    let ptt = storage::get("teamsync_ptt_enabled").as_deref() == Some("1");
+    crate::room::StartOptions { room_id: id, password: pw, ptt, server_name: format!("{server} · {channel}"), joining: false, sfw: false, game_mode: false, relay: false }
+}
+
 async fn voice_loop() {
-    let room = state::with(|s| s.room.clone());
     for rt in all() {
-        let Some(mv) = rt.borrow().my_voice.clone() else { continue };
+        let room = state::with(|s| s.room.clone());
+        let Some(mv) = rt.borrow().my_voice.clone().filter(|m| !m.hopping) else { continue };
         let sid = sid_of(&rt);
+        if !room.is_empty() && mv.room.as_deref() == Some(room.as_str()) && voice_room(&sid, &mv.ch).is_some_and(|(id, _)| id != room) {
+            dom::spawn(hop_voice(rt.clone(), mv.token));
+            continue;
+        }
         if !room.is_empty() && mv.room.as_deref() == Some(room.as_str()) {
             let (mute, deaf, live) = my_voice_state();
             let s = format!("{mute}|{deaf}|{live}");
@@ -2068,26 +2446,21 @@ async fn voice_loop() {
                 emit("ts:server-voice", json!({ "sid": sid }));
             }
         } else {
-            send_eph(&rt, json!({ "k": "vcl", "ch": mv.ch })).await;
-            {
-                let mut r = rt.borrow_mut();
-                if let Some(map) = r.voice.get_mut(&mv.ch) {
-                    map.remove(&me());
-                }
-                r.my_voice = None;
-            }
-            emit("ts:server-voice", json!({ "sid": sid }));
+            rt.borrow_mut().my_voice = None;
+            drop_voice(&rt, &mv.ch).await;
         }
     }
 }
 
 pub async fn join_voice(sid: &str, ch: &str) -> bool {
     let Some(rt) = get(sid) else { return false };
-    let (channel_name, server_name, can_connect, online) = {
+    let (can_connect, online) = {
         let r = rt.borrow();
         let Some(st) = &r.st else { return false };
-        let Some(c) = st.channels.get(ch).filter(|c| c.kind == "voice") else { return false };
-        (c.name.clone(), st.name.clone(), ss::has(ss::channel_perms(st, &me(), ch), P::CONNECT), is_online_rt(&r))
+        if st.channels.get(ch).is_none_or(|c| c.kind != "voice") {
+            return false;
+        }
+        (ss::has(ss::channel_perms(st, &me(), ch), P::CONNECT), is_online_rt(&r))
     };
     if !can_connect {
         toast::warn(&t("servers.noConnect"));
@@ -2103,32 +2476,46 @@ pub async fn join_voice(sid: &str, ch: &str) -> bool {
         crate::shell::core::set_view("call", None);
         return true;
     }
-    if !room.is_empty() {
-        for o in all() {
-            if let Some(m) = o.borrow_mut().my_voice.as_mut() {
-                m.room = None;
-            }
+    // Önceki kanaldan çıkılır; süren oda geçişi de iptal olur (kaydı gider).
+    for o in all() {
+        let old = o.borrow_mut().my_voice.take();
+        if let Some(m) = old {
+            drop_voice(&o, &m.ch).await;
         }
+    }
+    if !room.is_empty() {
         crate::room::disconnect_app();
         dom::sleep(400).await;
     }
-    let ptt = storage::get("teamsync_ptt_enabled").as_deref() == Some("1");
     state::with_mut(|s| s.is_joining = false);
-    rt.borrow_mut().my_voice = Some(MyVoice { ch: ch.into(), since: dom::now(), room: Some(id.clone()), last_state: String::new() });
-    let ok = crate::room::start_app(
-        crate::room::StartOptions { room_id: id, password: pw, ptt, server_name: format!("{server_name} · {channel_name}"), joining: false, sfw: false, game_mode: false, relay: false },
-        None,
-    )
-    .await;
-    if !ok {
-        rt.borrow_mut().my_voice = None;
+    let token = next_token();
+    rt.borrow_mut().my_voice = Some(MyVoice { token, hopping: false, ch: ch.into(), since: dom::now(), room: Some(id.clone()), last_state: String::new() });
+    if !crate::room::start_app(voice_options(&rt, ch, id, pw), None).await {
+        // Hızlı çift tıklamada yarıda kesilen ilk açılış, sonrakinin kaydını silmesin.
+        if with_voice(&rt, token, |_| ()) {
+            rt.borrow_mut().my_voice = None;
+            drop_voice(&rt, ch).await;
+        }
         return false;
     }
     voice_loop().await;
     true
 }
 
+fn next_token() -> u32 {
+    NEXT_TOKEN.with(|t| {
+        t.set(t.get() + 1);
+        t.get()
+    })
+}
+
 pub fn leave_voice() {
+    for rt in all() {
+        let mut r = rt.borrow_mut();
+        if r.my_voice.as_ref().is_some_and(|m| m.hopping) {
+            r.my_voice = None;
+        }
+    }
     if crate::room::in_room() {
         crate::room::disconnect_app();
     }
@@ -2255,12 +2642,34 @@ pub async fn leave(sid: &str) -> Result<(), SubmitError> {
     if rt.borrow().my_voice.is_some() {
         leave_voice();
     }
-    let (online, member) = (is_online_rt(&rt.borrow()), is_member_rt(&rt.borrow()));
-    if online && member {
-        let _ = submit(sid, "member.leave", json!({}), None).await;
+    if !is_member_rt(&rt.borrow()) {
+        remove_local(&rt, "left");
+        return Ok(());
     }
-    remove_local(&rt, "left");
+    // Barındırıcı yoksa kayıt gizli tutulur; biri görününce ayrılma gönderilir.
+    // Aksi hâlde diğerleri beni sonsuza dek üye görürdü.
+    rt.borrow_mut().rec["leaving"] = json!(dom::now_ms());
+    save_rec(&rt).await;
+    emit("ts:server", json!({ "sid": sid, "removed": true, "reason": "left" }));
+    emit("ts:servers", json!({ "sid": sid }));
+    finish_leave(&rt);
     Ok(())
+}
+
+fn finish_leave(rt: &RtRef) {
+    if rt.borrow().removed || !is_online_rt(&rt.borrow()) || std::mem::replace(&mut rt.borrow_mut().leave_busy, true) {
+        return;
+    }
+    let r2 = rt.clone();
+    dom::spawn(async move {
+        let sid = sid_of(&r2);
+        let res = submit(&sid, "member.leave", json!({}), None).await;
+        r2.borrow_mut().leave_busy = false;
+        let retry = res.is_err_and(|e| matches!(e.reason.as_str(), "timeout" | "offline" | "clock" | "gone"));
+        if !retry && leaving(&r2.borrow()) {
+            remove_local(&r2, "left");
+        }
+    });
 }
 
 /// Generic control action (rename, roles, channels, bans, hosts…).
@@ -2284,10 +2693,12 @@ fn remove_local(rt: &RtRef, reason: &str) {
     if std::mem::replace(&mut rt.borrow_mut().removed, true) {
         return;
     }
-    let in_voice = rt.borrow().my_voice.as_ref().and_then(|m| m.room.clone()).is_some_and(|r| r == state::with(|s| s.room.clone()));
-    if in_voice {
+    let room = state::with(|s| s.room.clone());
+    let mv = rt.borrow_mut().my_voice.take();
+    if mv.is_some_and(|m| m.hopping || (!room.is_empty() && m.room.as_deref() == Some(room.as_str()))) {
         leave_voice();
     }
+    let reason = if leaving(&rt.borrow()) { "left" } else { reason };
     unsubscribe(rt);
     let sid = sid_of(rt);
     let topic = rt.borrow().topic.clone();
@@ -2349,9 +2760,29 @@ pub fn send_typing(sid: &str, ch: &str) {
 }
 
 async fn ensure_started() {
+    // Açılış sürüyorsa bitmesi beklenir; yoksa ilk olaylar boş listeye düşer.
+    for _ in 0..100 {
+        if !STARTING.with(|s| s.get()) {
+            break;
+        }
+        dom::sleep(100).await;
+    }
     if !STARTED.with(|s| s.get()) {
         start().await;
     }
+}
+
+/// Mesaj yedeğinden gelen üyelik kaydı: sunucu listede görünür, günlük ve
+/// mesajlar barındırıcılardan istenir.
+pub async fn adopt(rec: &Value) -> bool {
+    let sid = rec["gid"].as_str().unwrap_or("");
+    if !STARTED.with(|s| s.get()) || rec["kind"] != "server" || sid.is_empty() || get(sid).is_some() {
+        return false;
+    }
+    let Ok(rt) = activate(rec.clone()).await else { return false };
+    emit("ts:servers", json!({ "sid": sid }));
+    dom::set_timeout(6000, move || ask_key_if_alone(&rt));
+    true
 }
 
 pub async fn start() {
@@ -2387,7 +2818,13 @@ pub async fn start() {
         dom::set_interval(30_000, || {
             let now = dom::now();
             for rt in all() {
+                let gone = rt.borrow().rec["leaving"].as_f64().is_some_and(|at| at > 0.0 && now - at > LEAVE_TTL);
+                if gone {
+                    remove_local(&rt, "left");
+                    continue;
+                }
                 if is_host_rt(&rt.borrow()) {
+                    ask_key_if_alone(&rt);
                     let r2 = rt.clone();
                     dom::spawn(async move { refresh_invite_subs(&r2).await });
                     let due = rt.borrow().st.as_ref().is_some_and(|s| s.public) && now - rt.borrow().dir_at > 300_000.0;
@@ -2397,13 +2834,12 @@ pub async fn start() {
                     }
                     continue;
                 }
-                let (online, has_st, joined) = {
+                let (online, joined) = {
                     let r = rt.borrow();
-                    (is_online_rt(&r), r.st.is_some(), r.rec["joinedAt"].as_f64().unwrap_or(0.0))
+                    (is_online_rt(&r), r.rec["joinedAt"].as_f64().unwrap_or(0.0))
                 };
-                if !online && has_st && now - joined > 60_000.0 {
-                    let r2 = rt.clone();
-                    dom::spawn(async move { request_key(&r2, false).await });
+                if now - joined > 60_000.0 {
+                    ask_key_if_alone(&rt);
                 }
                 if rt.borrow().pending_online != Some(online) {
                     rt.borrow_mut().pending_online = Some(online);
@@ -2413,6 +2849,7 @@ pub async fn start() {
         }),
     ];
     TIMERS.with(|t| t.borrow_mut().extend(ids));
+    ask_keys_soon();
     emit("ts:servers", json!({}));
 }
 
@@ -2456,6 +2893,7 @@ pub fn on_connect(_c: &Rc<Client>) {
     for rt in all() {
         subscribe(&rt);
     }
+    ask_keys_soon();
 }
 
 fn member_name_rt(rt: &Rt, fid: &str) -> String {
@@ -2491,7 +2929,7 @@ pub fn list() -> Vec<ListEntry> {
     let sum = |v: &Value| v.as_object().map(|o| o.values().filter_map(|x| x.as_u64()).sum()).unwrap_or(0);
     let mut out: Vec<ListEntry> = all()
         .iter()
-        .filter(|r| !r.borrow().removed)
+        .filter(|r| !r.borrow().removed && !leaving(&r.borrow()))
         .map(|rt| {
             let r = rt.borrow();
             ListEntry {

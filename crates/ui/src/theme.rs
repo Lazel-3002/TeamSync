@@ -3,7 +3,8 @@
 //! Everything here previews live; only Save in the settings window persists.
 
 use crate::i18n::{self, t};
-use crate::settings::{mark_settings_dirty, USER_SIMPLE_UI_KEY, USER_THEME_KEY};
+use crate::settings::{mark_settings_dirty, USER_MOTION_FX_KEY, USER_SIMPLE_UI_KEY, USER_THEME_KEY};
+use crate::shell::ui::icon;
 use crate::{bridge, dom, storage, toast};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsCast;
@@ -44,13 +45,14 @@ const CUSTOM_PRESETS: [(&str, &str, &str, &str, &str); 14] = [
     ("sunset", "Sunset Club", "#2b1621", "#ff6b9d", "#f97316"),
 ];
 
-/// id (= theme), name key, bg, accent, button.
+/// id (= theme), name key, bg, accent, button. Renkler style.css içindeki
+/// --bg-dark / --acc / --acc-btn ile aynı: kart ne gösteriyorsa o uygulanır.
 const BUILT_IN: [(&str, &str, &str, &str, &str); 6] = [
-    ("aurora", "settings.themeAurora", "#3d164e", "#cf4fa7", "#4f68e8"),
-    ("black", "settings.themeBlack", "#17171b", "#555764", "#26313d"),
-    ("navy", "settings.themeNavy", "#14294d", "#2b7bc4", "#29428a"),
-    ("white", "settings.themeWhite", "#e4e9f2", "#2563eb", "#2563eb"),
-    ("violet", "settings.themeViolet", "#e6dcfa", "#7c3aed", "#7c3aed"),
+    ("aurora", "settings.themeAurora", "#20162b", "#d05ca8", "#4f5fe0"),
+    ("black", "settings.themeBlack", "#0a0a0c", "#8b8d98", "#a5a7b3"),
+    ("navy", "settings.themeNavy", "#081426", "#3b82f6", "#2563eb"),
+    ("white", "settings.themeWhite", "#f3f6fb", "#2563eb", "#2563eb"),
+    ("violet", "settings.themeViolet", "#f6f4fc", "#8b5cf6", "#7c3aed"),
     ("custom", "settings.themeCustom", "#1a1130", "#a855f7", "#8b5cf6"),
 ];
 
@@ -98,6 +100,20 @@ pub fn apply_simple_ui(enabled: bool, persist: bool) -> bool {
         storage::set(USER_SIMPLE_UI_KEY, if enabled { "1" } else { "0" });
     }
     enabled
+}
+
+/// Hareketli süsler (ışıklar, açılış animasyonları): varsayılan KAPALI.
+pub fn motion_fx_enabled() -> bool {
+    storage::get(USER_MOTION_FX_KEY).as_deref() == Some("1")
+}
+
+pub fn apply_motion_fx(enabled: bool, persist: bool) {
+    let v = if enabled { "1" } else { "0" };
+    dom::set_attr(&dom::html(), "data-motion-fx", v);
+    dom::set_checked("user-settings-motion-fx", enabled);
+    if persist {
+        storage::set(USER_MOTION_FX_KEY, v);
+    }
 }
 
 pub fn hex_luminance(hex: &str) -> f64 {
@@ -177,6 +193,7 @@ pub fn apply_custom_colors(c: &Colors, persist: bool) {
     let light = hex_luminance(&c.bg) > 0.5;
     let _ = st.set_property("--custom-text-main", if light { "#172033" } else { "#f5f5f5" });
     let _ = st.set_property("--custom-text-mut", if light { "#5b6472" } else { "#b7b2c4" });
+    let _ = st.set_property("--custom-status-online", if light { "#2f7d62" } else { "#91bca5" });
     sync_swatch_state(c);
     if persist {
         storage::set(CUSTOM_BG_KEY, &c.bg);
@@ -317,7 +334,7 @@ fn delete_saved_palette(id: &str) {
     render_presets();
 }
 
-fn set_editor(c: &Colors) {
+pub fn set_editor(c: &Colors) {
     for (role, v) in [("bg", &c.bg), ("accent", &c.accent), ("button", &c.button)] {
         dom::set_value(&format!("settings-custom-{role}"), v);
         dom::set_value(&format!("settings-custom-{role}-hex"), &v.to_uppercase());
@@ -377,8 +394,8 @@ fn card_html(c: &Card) -> String {
         c.bg,
         c.accent,
         c.button,
-        badge(&format!("settings-theme-preset-star{}", if fav { " active" } else { "" }), if fav { "★" } else { "☆" }, &t(if fav { "settings.themeUnfavorite" } else { "settings.themeFavorite" }), Some(fav), "data-star"),
-        if c.kind == "saved" { badge("settings-theme-preset-del", "✕", &t("settings.themeDeletePalette"), None, "data-del") } else { String::new() },
+        badge(&format!("settings-theme-preset-star{}", if fav { " active" } else { "" }), &icon(if fav { "starFilled" } else { "star" }, 13), &t(if fav { "settings.themeUnfavorite" } else { "settings.themeFavorite" }), Some(fav), "data-star"),
+        if c.kind == "saved" { badge("settings-theme-preset-del", &icon("x", 11), &t("settings.themeDeletePalette"), None, "data-del") } else { String::new() },
         l = dom::esc(&c.label)
     )
 }
@@ -442,7 +459,9 @@ fn bind_card_host(id: &str) {
         }
         let Some(card) = dom::closest(&e, ".settings-theme-preset-swatch") else { return };
         mark_settings_dirty();
-        if let Some(theme) = dom::data(&card, "presetTheme") {
+        // "Kendi Temam" kartı kayıtlı özel renkleri gösterir: yalnızca temayı
+        // değiştirmek az önce önizlenen paletin renklerini bırakıyordu.
+        if let Some(theme) = dom::data(&card, "presetTheme").filter(|th| th != "custom") {
             apply_user_theme(&theme, false);
             return;
         }
@@ -538,7 +557,8 @@ pub fn apply_user_theme(theme: &str, persist: bool) -> String {
         }
     }
     sync_theme_selection(Some(&selected));
-    let custom_bg = (selected == "custom").then(|| custom_colors().bg);
+    // Önizlemede pencere zemini de düzenleyicideki kaydedilmemiş renge uysun.
+    let custom_bg = (selected == "custom").then(|| if persist { custom_colors().bg } else { editor_colors().bg });
     bridge::set_window_theme(&selected, persist, custom_bg.as_deref());
     selected
 }
@@ -561,5 +581,9 @@ pub fn bind_settings_inputs() {
             apply_simple_ui(s2.checked(), false);
         });
     }
+    dom::on_id("user-settings-motion-fx", "change", |_| {
+        mark_settings_dirty();
+        apply_motion_fx(dom::checked("user-settings-motion-fx"), false);
+    });
 }
 

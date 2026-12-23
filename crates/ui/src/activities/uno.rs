@@ -5,6 +5,7 @@
 //! cancels a pending penalty); a playable drawn card offers Play / Keep.
 //! Bots play on the host (port of js/uno.js).
 
+use crate::shell::ui::{icon, icon_stroke};
 use crate::{dom, focus, rtc, state, toast};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -325,10 +326,10 @@ fn render_lobby() {
                         i as f64 * 0.05,
                         dom::esc(&initial(&p.name)),
                         dom::esc(&p.name),
-                        if is_h { " 👑" } else { "" },
-                        if bot { " 🤖" } else { "" },
+                        if is_h { format!(r#" <span class="u-role-ico" title="Kurucu">{}</span>"#, icon("crown", 14)) } else { String::new() },
+                        if bot { format!(r#" <span class="u-role-ico" title="Bot">{}</span>"#, icon("bot", 14)) } else { String::new() },
                         if p.id == me { r#" <span class="u-you">(sen)</span>"# } else { "" },
-                        if host && p.id != me { format!(r#"<button class="u-kick" data-uno-kick="{}" title="{} at">✕</button>"#, dom::esc(&p.id), if bot { "Botu" } else { "Oyuncuyu" }) } else { String::new() }
+                        if host && p.id != me { format!(r#"<button class="u-kick" data-uno-kick="{}" title="{t} at" aria-label="{t} at">{}</button>"#, dom::esc(&p.id), icon_stroke("x", 12, 2.5), t = if bot { "Botu" } else { "Oyuncuyu" }) } else { String::new() }
                     )
                 })
                 .collect::<String>(),
@@ -450,7 +451,7 @@ fn render_game() {
         )
     });
     let my_turn = turn_id.as_deref() == Some(me.as_str());
-    let me_idx = players.iter().position(|p| p.id == me).unwrap_or(0);
+    let me_idx = players.iter().position(|p| p.id == me);
     let n = players.len();
     let new_batch = seq > 0 && seq != last_action_seq;
     let events: Vec<Event> = if new_batch { events_all } else { Vec::new() };
@@ -459,8 +460,9 @@ fn render_game() {
     let my_draw = events.iter().any(|e| e.kind == "draw" && e.actor_id.as_deref() == Some(me.as_str()));
 
     if let Some(opp) = dom::by_id("uno-opponents") {
-        let html: String = (1..n.max(1))
-            .filter_map(|k| players.get((me_idx + k) % n))
+        // İzleyici masada değil: herkes listede görünsün.
+        let html: String = (usize::from(me_idx.is_some())..n)
+            .filter_map(|k| players.get(me_idx.map_or(k, |i| (i + k) % n)))
             .map(|p| {
                 let bot = p.id.starts_with("bot-");
                 format!(
@@ -1139,6 +1141,29 @@ fn state_msg(s: &Uno, events: bool, winner: bool) -> Value {
     })
 }
 
+/// Ağdan gelen oyuncu listesi: yalnız beklenen alanlar, doğru tiplerle.
+fn sanitize_players(v: &Value) -> Vec<Player> {
+    let text = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        o => o.to_string(),
+    };
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .take(12)
+        .filter_map(|p| {
+            let id = p["id"].as_str().filter(|i| !i.is_empty() && i.len() <= 128)?;
+            let count = p["count"].as_f64().or_else(|| p["count"].as_str().and_then(|s| s.trim().parse().ok())).unwrap_or(0.0);
+            Some(Player { id: id.into(), name: crate::util::trunc(&text(&p["name"]), 40), count: count.clamp(0.0, 200.0) as u32, is_bot: false })
+        })
+        .collect()
+}
+
+fn spectating() -> bool {
+    state::with(|s| s.spectating)
+}
+
 /// Broadcast the public state, send everyone their own hand, redraw.
 fn host_sync() {
     update_counts();
@@ -1158,6 +1183,10 @@ fn host_sync() {
     }
     render_current();
     maybe_bot_turn();
+    // `uno-state` yayını lobiyi "oynanıyor" yapar; oyun bittiyse geri açılır.
+    if !u(|s| s.started) {
+        crate::lobbies::mark_waiting();
+    }
 }
 
 fn render_current() {
@@ -1171,9 +1200,14 @@ fn render_current() {
     }
 }
 
+fn lobby_msg(s: &Uno) -> Value {
+    json!({ "type": "uno-lobby", "host": s.host, "started": s.started, "maxPlayers": s.max_players, "players": public_players(s, true), "rules": s.rules })
+}
+
 fn host_broadcast_lobby() {
-    let msg = u(|s| json!({ "type": "uno-lobby", "host": s.host, "started": s.started, "maxPlayers": s.max_players, "players": public_players(s, true), "rules": s.rules }));
+    let (msg, seats) = u(|s| (lobby_msg(s), s.max_players.saturating_sub(s.players.iter().filter(|p| p.is_bot).count())));
     rtc::broadcast(msg);
+    crate::lobbies::set_seats(seats);
 }
 
 fn render_settings() {
@@ -1278,14 +1312,27 @@ fn send_join() {
 fn join_as_guest() {
     u(|s| s.joined = true);
     focus::remove_inactive_overlay("uno-card");
-    ensure_me_listed();
+    let watching = spectating();
+    if !watching {
+        ensure_me_listed();
+    }
     if focus::focused().is_none() {
         if let Some(c) = dom::by_id("uno-card") {
             focus::toggle_focus(&c);
         }
     }
-    send_join();
+    if !watching {
+        send_join();
+    }
     render_lobby();
+}
+
+/// Kurucu gidince lobide de kalma: yoksa oda geneli etkinlik mesajları düşer.
+fn leave_dead_lobby() {
+    if let Some(l) = crate::lobbies::active_lobby().filter(|l| l["activity"] == "uno") {
+        crate::lobbies::exit_dead_lobby(&l, true);
+        crate::lobbies::sync_lobbies_list();
+    }
 }
 
 fn host_remove_player(pid: &str) {
@@ -1349,6 +1396,7 @@ pub fn on_peer_left(peer_id: &str) {
         if host != me {
             toast::warn("Kurucu bağlantısı koptu, UNO kapatıldı.");
             close_local();
+            leave_dead_lobby();
         }
         return;
     }
@@ -1366,13 +1414,13 @@ pub fn sync_new_peer(peer_id: &str) {
         if s.started {
             state_msg(s, false, false)
         } else {
-            json!({ "type": "uno-lobby", "host": s.host, "started": false, "players": public_players(s, true), "rules": s.rules })
+            lobby_msg(s)
         }
     });
     rtc::broadcast_to(peer_id, msg);
 }
 
-fn close_local() {
+pub fn close_local() {
     u(|s| {
         dom::clear_timeout(s.bot_timer);
         let max = s.max_players;
@@ -1438,18 +1486,18 @@ pub fn handle_message(peer_id: &str, msg: &Value) {
             u(|s| {
                 s.host = Some(peer_id.to_string());
                 s.started = started;
-                if let Some(m) = msg["maxPlayers"].as_u64().filter(|m| *m > 0) {
+                if let Some(m) = msg["maxPlayers"].as_u64().filter(|m| (1..=12).contains(m)) {
                     s.max_players = m as usize;
                 }
                 if msg["rules"].is_object() {
                     s.rules = coerce_rules(&msg["rules"]);
                 }
-                s.players = parse_list(&msg["players"], 16);
+                s.players = sanitize_players(&msg["players"]);
             });
             if !started {
                 open_card();
                 if u(|s| s.joined) {
-                    if ensure_me_listed() {
+                    if !spectating() && ensure_me_listed() {
                         send_join();
                     }
                     render_lobby();
@@ -1463,7 +1511,10 @@ pub fn handle_message(peer_id: &str, msg: &Value) {
             if !i_host {
                 return;
             }
-            if u(|s| s.started) {
+            // "İzle" ile gelen oyuncu yapılmaz (eski sürümler yine uno-join yollar).
+            let in_list = |l: &Value, k: &str| l[k].as_array().is_some_and(|a| a.iter().any(|p| p["id"].as_str() == Some(peer_id)));
+            let watcher = crate::lobbies::active_lobby().is_some_and(|l| in_list(&l, "spectators") && !in_list(&l, "players"));
+            if watcher || u(|s| s.started) {
                 sync_new_peer(peer_id);
                 return;
             }
@@ -1473,7 +1524,7 @@ pub fn handle_message(peer_id: &str, msg: &Value) {
                     return false;
                 }
                 if !already {
-                    let name = msg["name"].as_str().filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| "?".into());
+                    let name = msg["name"].as_str().filter(|n| !n.is_empty()).map(|n| crate::util::trunc(n, 40)).unwrap_or_else(|| "?".into());
                     s.players.push(Player { id: peer_id.into(), name, count: 0, is_bot: false });
                 }
                 true
@@ -1481,6 +1532,9 @@ pub fn handle_message(peer_id: &str, msg: &Value) {
             if added {
                 host_broadcast_lobby();
                 render_lobby();
+            } else {
+                // Masa dolu: sessizce yok sayılan kişi sonsuza dek bekliyordu.
+                rtc::broadcast_to(peer_id, json!({ "type": "uno-kick", "reason": "full" }));
             }
         }
         "uno-play" if i_host => {
@@ -1499,7 +1553,7 @@ pub fn handle_message(peer_id: &str, msg: &Value) {
             let winner = msg["winnerId"].as_str().map(str::to_string);
             u(|s| {
                 s.started = started;
-                s.players = parse_list(&msg["players"], 16);
+                s.players = sanitize_players(&msg["players"]);
                 s.turn_id = msg["turnId"].as_str().map(str::to_string);
                 s.dir = msg["dir"].as_i64().map(|d| if d < 0 { -1 } else { 1 }).unwrap_or(1);
                 s.color = msg["color"].as_str().map(str::to_string);
@@ -1549,13 +1603,17 @@ pub fn handle_message(peer_id: &str, msg: &Value) {
             if host.as_deref() == Some(peer_id) {
                 toast::warn("Kurucu ayrıldı, UNO kapatıldı.");
                 close_local();
+                leave_dead_lobby();
+            } else if i_host {
+                // Oyuncu kapattı: listeden düşmezse sıra onda takılı kalıyordu.
+                host_remove_player(peer_id);
             }
         }
         "uno-kick" => {
             if host.as_deref() != Some(peer_id) {
                 return;
             }
-            toast::warn("Kurucu seni UNO oyunundan attı.");
+            toast::warn(if msg["reason"].as_str() == Some("full") { "Koltuklar dolu." } else { "Kurucu seni UNO oyunundan attı." });
             if state::with(|s| s.active_lobby_id.is_some()) {
                 crate::lobbies::leave_active_lobby();
             }
@@ -1580,8 +1638,10 @@ pub fn init() {
             Some(_) => {
                 open_card();
                 u(|s| s.joined = true);
-                ensure_me_listed();
-                send_join();
+                if !spectating() {
+                    ensure_me_listed();
+                    send_join();
+                }
                 render_lobby();
             }
             None => become_host(),

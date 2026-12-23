@@ -2,7 +2,7 @@
 //! touch the account, network or input are only honoured for the main
 //! window (Electron's `isMainWindowSender`).
 
-use crate::{activity, diag, discovery, hooks, identity, paths, power, remote, settings, shell, state::AppState, updater, wins};
+use crate::{activity, diag, discovery, hooks, identity, paths, power, remote, settings, shell, state::AppState, store, updater, wins};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, State, Webview};
 
@@ -112,11 +112,7 @@ pub fn toggle_fullscreen(window: Webview) -> bool {
 #[tauri::command]
 pub fn load_accounts(window: Webview) -> Value {
     main_only!(window, json!([]));
-    std::fs::read_to_string(paths::get().base_file("accounts.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .filter(|v| v.is_array())
-        .unwrap_or_else(|| json!([]))
+    store::load_json(&paths::get().base_file("accounts.json"), Value::is_array).good().unwrap_or_else(|| json!([]))
 }
 
 #[tauri::command]
@@ -127,7 +123,8 @@ pub fn save_accounts(window: Webview, accounts: Value) -> bool {
         _ => return false,
     }
     let text = serde_json::to_string_pretty(&accounts).unwrap_or_default();
-    std::fs::write(paths::get().base_file("accounts.json"), text).is_ok()
+    let p = paths::get();
+    store::exclusive(&p.base, || store::save_json(&p.base_file("accounts.json"), &text, Value::is_array)).is_ok()
 }
 
 #[tauri::command]
@@ -210,7 +207,7 @@ pub fn set_window_theme(window: Webview, app: AppHandle, theme: String, persist:
     let custom = custom_bg.filter(|c| theme == "custom" && settings::is_hex_color(c));
     let color = match &custom {
         Some(c) => c.clone(),
-        None => settings::theme_bg(&theme).unwrap_or("#0f172a").to_string(),
+        None => settings::theme_bg(&theme).unwrap_or("#20162b").to_string(),
     };
     if persist {
         settings::update(|s| {
@@ -255,19 +252,53 @@ pub fn get_device_credentials(window: Webview, slot: Option<i64>) -> Option<Valu
 #[tauri::command]
 pub fn get_device_id(window: Webview) -> Option<String> {
     main_only!(window, None);
-    Some(identity::device_id())
+    identity::device_id()
 }
 
 #[tauri::command]
 pub fn get_device_info(window: Webview) -> Option<Value> {
     main_only!(window, None);
-    Some(identity::device_info(env!("CARGO_PKG_VERSION")))
+    identity::device_info(env!("CARGO_PKG_VERSION"))
 }
 
 #[tauri::command]
 pub fn get_account_code(window: Webview, slot: Option<i64>) -> Option<String> {
     main_only!(window, None);
     identity::account_code(slot)
+}
+
+#[tauri::command]
+pub fn get_account_channel_key(window: Webview, slot: i64) -> Option<String> {
+    main_only!(window, None);
+    identity::account_channel_key(slot)
+}
+
+#[tauri::command]
+pub fn code_rotation(window: Webview, slot: i64, step: String) -> Option<Value> {
+    main_only!(window, None);
+    identity::code_rotation(slot, &step)
+}
+
+#[tauri::command]
+pub fn backup_key(window: Webview, slot: i64, op: String, value: Option<String>, replace: Option<bool>) -> Option<String> {
+    main_only!(window, None);
+    identity::backup_key(slot, &op, value.as_deref(), replace.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn account_identity(window: Webview, fid: String, op: String, value: Option<Value>) -> Value {
+    main_only!(window, Value::Null);
+    identity::account_identity(&fid, &op, &value.unwrap_or(Value::Null))
+}
+
+/// Settings > Connections, "DNS" row: a real, uncached lookup with the chosen
+/// DNS-over-HTTPS provider.
+#[tauri::command]
+pub async fn net_dns_check(window: Webview) -> Option<Value> {
+    if !is_main(&window) {
+        return None;
+    }
+    Some(crate::dns::check().await)
 }
 
 #[tauri::command]
@@ -362,10 +393,10 @@ pub fn direct_connect(window: Webview, ip: String) {
 }
 
 #[tauri::command]
-pub fn register_ptt(window: Webview, key: String) {
+pub fn register_ptt(window: Webview, key: String, binding: Option<Value>) {
     main_only!(window, ());
     if key.len() <= 64 {
-        hooks::register_ptt(if key.is_empty() { "Space" } else { &key });
+        hooks::register_ptt(if key.is_empty() { "Space" } else { &key }, binding.as_ref());
     }
 }
 
@@ -382,10 +413,22 @@ pub fn notify(window: Webview, app: AppHandle, title: String, body: String) {
 }
 
 #[tauri::command]
-pub fn set_remote_control(window: Webview, active: bool) {
+pub fn set_remote_control(window: Webview, app: AppHandle, active: bool) {
     main_only!(window, ());
-    remote::set_enabled(active);
-    eprintln!("remote control: {}", if active { "ACTIVE" } else { "off" });
+    let on = remote::set_enabled(active);
+    eprintln!("remote control: {}", if on { "ACTIVE" } else { "off" });
+    if active && !on {
+        // Yalnızca bir pencere paylaşılıyor: arayüz de oturumu kapatsın.
+        eprintln!("remote control refused: not a whole screen");
+        wins::emit_main(&app, "remote-control-killed", ());
+    }
+}
+
+/// The surface being shared; true = a whole screen (control is possible).
+#[tauri::command]
+pub fn set_share_target(window: Webview, surface: String, label: String, width: f64, height: f64) -> bool {
+    main_only!(window, false);
+    remote::set_share_target(&surface, &label, width, height)
 }
 
 #[tauri::command]
@@ -459,9 +502,9 @@ pub fn activity_remove_custom(window: Webview, id: String) -> Value {
 }
 
 #[tauri::command]
-pub fn activity_set_hidden(window: Webview, id: String, hidden: bool) -> Value {
+pub fn activity_set_hidden(window: Webview, id: String, hidden: bool, name: Option<String>) -> Value {
     main_only!(window, Value::Null);
-    activity::set_hidden(&id, hidden)
+    activity::set_hidden(&id, hidden, name.as_deref())
 }
 
 #[tauri::command]

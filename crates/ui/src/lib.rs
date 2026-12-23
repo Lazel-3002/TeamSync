@@ -9,6 +9,7 @@ pub mod js;
 pub mod dom;
 pub mod storage;
 pub mod bridge;
+pub mod migration;
 pub mod pages;
 pub mod i18n;
 pub mod util;
@@ -19,6 +20,11 @@ pub mod settings;
 pub mod theme;
 pub mod volume;
 pub mod sounds;
+pub mod call_sounds;
+pub mod profile_media;
+pub mod net_settings;
+pub mod msg_backup;
+pub mod room_qr;
 pub mod audio;
 pub mod ice;
 pub mod rtc;
@@ -69,7 +75,7 @@ pub fn start() {
         "tray" => pages::tray(),
         "notification" => pages::notification(),
         "cursor" => pages::cursor_overlay(),
-        _ => main_page(),
+        _ => migration::before_start(main_page),
     }
 }
 
@@ -81,6 +87,8 @@ fn main_page() {
     dom::set_attr(&html, "data-theme", &theme);
     let simple = if storage::get("teamsync_simple_ui").as_deref() == Some("0") { "0" } else { "1" };
     dom::set_attr(&html, "data-simple-ui", simple);
+    // Hareketli süsler varsayılan kapalı; yalnızca kullanıcı açarsa '1'.
+    dom::set_attr(&html, "data-motion-fx", if storage::get("teamsync_motion_fx").as_deref() == Some("1") { "1" } else { "0" });
 
     // The saved language is applied before the device sign-in starts, so the
     // auth screen never shows the static Turkish markup.
@@ -94,11 +102,16 @@ fn main_page() {
     friends::bind();
     settings::init_user_settings();
     files::init_preview();
+    files::init_drop();
+    moderation::init();
+    rtc::start_peer_timeout_sweep();
     dm::bind();
     lobbies::bind();
     lightbox::bind();
     control::bind();
     shell::init();
+    call_sounds::init();
+    net_settings::init();
     media::init();
     color_picker::init();
     space::groups::init();

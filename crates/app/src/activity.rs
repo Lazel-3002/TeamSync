@@ -7,7 +7,7 @@
 //! Privacy: the process list never leaves this process; the UI only receives
 //! the matched game's name/appid, and only that is published to the network.
 
-use crate::{paths, power, wins};
+use crate::{paths, power, store, wins};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -15,25 +15,66 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tauri::AppHandle;
-use teamsync_core::activity::{self as P, CustomGame, EpicApp, ExeRef, Game, KnownGame, Process, SteamApp};
+use teamsync_core::activity::{self as P, CustomGame, EpicApp, ExeRef, Game, HiddenGame, KnownGame, Process, SteamApp};
 
 const INDEX_VERSION: u32 = 2;
 const INDEX_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 const POLL: Duration = Duration::from_secs(15);
 const POLL_BATTERY: Duration = Duration::from_secs(30);
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+/// activity.json: `{enabled, custom: [...], hidden: [{id, name, steamAppId}]}`.
+#[derive(Serialize, Clone)]
 struct Settings {
-    #[serde(default = "yes")]
     enabled: bool,
-    #[serde(default)]
     custom: Vec<CustomGame>,
-    #[serde(default)]
-    hidden: Vec<String>,
+    hidden: Vec<HiddenGame>,
 }
 
-fn yes() -> bool {
-    true
+impl Settings {
+    /// Entry by entry: one unknown field must not reset everything.
+    fn from_json(v: &Value) -> Self {
+        let custom = v["custom"].as_array().into_iter().flatten().filter_map(|g| serde_json::from_value::<CustomGame>(g.clone()).ok());
+        Settings {
+            enabled: v["enabled"].as_bool() != Some(false),
+            custom: custom.filter(|g| P::is_valid_exe_name(&g.exe)).take(200).collect(),
+            hidden: P::normalize_hidden_list(&v["hidden"], 500),
+        }
+    }
+
+    fn hidden_ids(&self) -> Vec<String> {
+        self.hidden.iter().map(|h| h.id.clone()).collect()
+    }
+
+    /// Drops hidden entries of hand-added games that no longer exist.
+    fn clean_hidden(&mut self) {
+        let custom = &self.custom;
+        self.hidden.retain(|h| h.id.strip_prefix("custom:").is_none_or(|id| custom.iter().any(|g| g.id == id)));
+    }
+
+    /// Names entries that were stored as a bare id.
+    fn resolve_hidden_names(&mut self, lookup: &HashMap<String, Game>) -> bool {
+        let mut changed = false;
+        for h in &mut self.hidden {
+            let steam = h.id.strip_prefix("steam:").map(|s| s.parse::<u64>().unwrap_or(0));
+            if !h.name.is_empty() && (h.steam_app_id != 0 || steam.is_none()) {
+                continue;
+            }
+            let before = h.clone();
+            if let Some((name, sid)) = P::resolve_game_name(&h.id, lookup, &self.custom) {
+                if h.name.is_empty() {
+                    h.name = name;
+                }
+                if h.steam_app_id == 0 {
+                    h.steam_app_id = sid;
+                }
+            }
+            if h.steam_app_id == 0 {
+                h.steam_app_id = steam.unwrap_or(0);
+            }
+            changed |= *h != before;
+        }
+        changed
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -57,6 +98,15 @@ struct Current {
     icon: String,
 }
 
+impl Current {
+    fn public(&self) -> Value {
+        json!({
+            "id": self.id, "name": self.name, "source": self.source,
+            "steamAppId": self.steam_app_id, "startedAt": self.started_at, "icon": self.icon,
+        })
+    }
+}
+
 struct Detector {
     settings: Settings,
     index: Option<Index>,
@@ -64,6 +114,9 @@ struct Detector {
     known: Vec<KnownGame>,
     known_ignore: Vec<String>,
     current: Option<Current>,
+    /// A hidden game that is running: never published, only shown to the user
+    /// as "hidden" in the settings.
+    hidden_current: Option<Current>,
     miss_count: u32,
     app: Option<AppHandle>,
     wake: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
@@ -79,9 +132,7 @@ fn index_file() -> PathBuf {
     paths::get().file("activity-index.json")
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
-}
+use store::now_ms;
 
 fn with<R>(f: impl FnOnce(&mut Detector) -> R) -> Option<R> {
     DET.lock().as_mut().map(f)
@@ -102,6 +153,9 @@ impl Detector {
             custom: &self.settings.custom,
             ignore: &self.known_ignore,
         });
+        if self.settings.resolve_hidden_names(&self.lookup) {
+            self.save_settings();
+        }
     }
 
     fn game_count(&self) -> usize {
@@ -110,13 +164,7 @@ impl Detector {
     }
 
     fn public_current(&self) -> Value {
-        match &self.current {
-            None => Value::Null,
-            Some(c) => json!({
-                "id": c.id, "name": c.name, "source": c.source,
-                "steamAppId": c.steam_app_id, "startedAt": c.started_at, "icon": c.icon,
-            }),
-        }
+        self.current.as_ref().map(Current::public).unwrap_or(Value::Null)
     }
 
     fn state(&self) -> Value {
@@ -125,7 +173,9 @@ impl Detector {
             "enabled": self.settings.enabled,
             "current": self.public_current(),
             "custom": self.settings.custom,
-            "hidden": self.settings.hidden,
+            "hidden": self.settings.hidden_ids(),
+            "hiddenGames": self.settings.hidden,
+            "hiddenCurrent": self.hidden_current.as_ref().map(Current::public),
             "gameCount": self.game_count(),
             "lastScan": self.index.as_ref().map(|i| i.built_at).unwrap_or(0),
         })
@@ -133,13 +183,22 @@ impl Detector {
 
     fn save_settings(&self) {
         if let Ok(t) = serde_json::to_string(&self.settings) {
-            let _ = std::fs::write(settings_file(), t);
+            if let Err(e) = store::save_json(&settings_file(), &t, Value::is_object) {
+                eprintln!("activity.json could not be written: {e}");
+            }
         }
     }
 
     fn emit(&self) {
         if let Some(app) = &self.app {
             wins::emit_main(app, "activity-changed", self.public_current());
+        }
+    }
+
+    /// Redraws the open settings page when a hidden game starts or ends.
+    fn emit_state(&self) {
+        if let Some(app) = &self.app {
+            wins::emit_main(app, "activity-state-changed", self.state());
         }
     }
 
@@ -249,7 +308,7 @@ fn build_index() -> usize {
     let epic_apps = scan_epic();
     let index = Index { version: INDEX_VERSION, built_at: now_ms(), steam_path, steam_apps, epic_apps };
     if let Ok(t) = serde_json::to_string(&index) {
-        let _ = std::fs::write(index_file(), t);
+        let _ = store::write_atomic(&index_file(), t.as_bytes(), false);
     }
     with(|d| {
         d.index = Some(index);
@@ -325,7 +384,22 @@ fn poll() {
     let list: Vec<Process> = procs.iter().map(|p| Process { exe: p.exe.clone(), pid: p.pid }).collect();
     let (m, changed) = match with(|d| {
         let prev = d.current.as_ref().map(|c| c.id.clone());
-        let m = P::match_processes(&list, &d.lookup, &d.settings.hidden, app_id, prev.as_deref());
+        let hidden = d.settings.hidden_ids();
+        let m = P::match_processes(&list, &d.lookup, &hidden, app_id, prev.as_deref());
+        let hidden_run = if m.is_some() { None } else { P::match_processes(&list, &d.lookup, &[], app_id, None) };
+        let hidden_run = hidden_run.filter(|h| hidden.contains(&h.game.id));
+        if hidden_run.as_ref().map(|h| &h.game.id) != d.hidden_current.as_ref().map(|c| &c.id) {
+            d.hidden_current = hidden_run.map(|h| Current {
+                id: h.game.id,
+                name: h.game.name,
+                source: h.game.source,
+                steam_app_id: h.game.steam_app_id,
+                pid: h.pid,
+                started_at: now_ms(),
+                icon: String::new(),
+            });
+            d.emit_state();
+        }
         let changed = match (&m, &d.current) {
             (Some(m), Some(c)) => c.id != m.game.id || c.pid != m.pid,
             (Some(_), None) => true,
@@ -379,14 +453,9 @@ fn poll() {
 }
 
 pub fn init(app: AppHandle) {
-    let saved: Settings = std::fs::read_to_string(settings_file())
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or(Settings { enabled: true, ..Default::default() });
-    let mut settings = saved;
-    settings.custom.retain(|g| P::is_valid_exe_name(&g.exe));
-    settings.custom.truncate(200);
-    settings.hidden.truncate(500);
+    let saved = store::load_json(&settings_file(), Value::is_object).good().unwrap_or(Value::Null);
+    let mut settings = Settings::from_json(&saved);
+    settings.clean_hidden();
     let cached: Option<Index> = std::fs::read_to_string(index_file())
         .ok()
         .and_then(|t| serde_json::from_str::<Index>(&t).ok())
@@ -402,6 +471,7 @@ pub fn init(app: AppHandle) {
         known,
         known_ignore,
         current: None,
+        hidden_current: None,
         miss_count: 0,
         app: Some(app),
         wake: Some(tx),
@@ -472,7 +542,7 @@ pub fn add_custom(game: &Value) -> Value {
             steam: 0,
         });
         let hid = format!("custom:{id}");
-        d.settings.hidden.retain(|h| h != &hid);
+        d.settings.hidden.retain(|h| h.id != hid);
         d.save_settings();
         d.rebuild_lookup();
         d.schedule(300);
@@ -484,6 +554,10 @@ pub fn add_custom(game: &Value) -> Value {
 pub fn remove_custom(id: &str) -> Value {
     with(|d| {
         d.settings.custom.retain(|g| g.id != id);
+        d.settings.clean_hidden();
+        if d.hidden_current.as_ref().is_some_and(|c| c.id == format!("custom:{id}")) {
+            d.hidden_current = None;
+        }
         d.save_settings();
         d.rebuild_lookup();
         if d.current.as_ref().is_some_and(|c| c.id == format!("custom:{id}")) {
@@ -495,20 +569,34 @@ pub fn remove_custom(id: &str) -> Value {
     .unwrap_or(Value::Null)
 }
 
-pub fn set_hidden(id: &str, hidden: bool) -> Value {
+pub fn set_hidden(id: &str, hidden: bool, name: Option<&str>) -> Value {
     with(|d| {
-        if id.len() > 200 {
+        if id.is_empty() || id.len() > 200 {
             return d.state();
         }
-        d.settings.hidden.retain(|h| h != id);
+        d.settings.hidden.retain(|h| h.id != id);
+        let running = d.current.as_ref().is_some_and(|c| c.id == id);
         if hidden {
-            d.settings.hidden.push(id.to_string());
+            let known = match &d.current {
+                Some(c) if running => Some((c.name.clone(), c.steam_app_id)),
+                _ => P::resolve_game_name(id, &d.lookup, &d.settings.custom),
+            };
+            let (name, sid) = known.filter(|(n, _)| !n.is_empty()).unwrap_or_else(|| (name.unwrap_or("").to_string(), 0));
+            d.settings.hidden.extend(P::normalize_hidden_list(&json!([{ "id": id, "name": name, "steamAppId": sid }]), 1));
+            if running {
+                d.hidden_current = d.current.take();
+                d.miss_count = 0;
+                d.emit();
+            }
+        } else if d.hidden_current.as_ref().is_some_and(|c| c.id == id) {
+            d.hidden_current = None;
         }
+        let lookup = std::mem::take(&mut d.lookup);
+        d.settings.resolve_hidden_names(&lookup);
+        d.lookup = lookup;
         d.save_settings();
-        if hidden && d.current.as_ref().is_some_and(|c| c.id == id) {
-            d.current = None;
-            d.emit();
-        } else {
+        // A game shown again is detected at once and published.
+        if !running {
             d.schedule(300);
         }
         d.state()
@@ -665,4 +753,27 @@ pub fn icon_data_url(exe_path: &str) -> String {
 #[cfg(not(windows))]
 pub fn icon_data_url(_exe_path: &str) -> String {
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_both_settings_formats() {
+        let old = Settings::from_json(&json!({ "enabled": false, "custom": [{ "id": "a.exe", "exe": "a.exe", "name": "A" }, { "exe": 5 }], "hidden": ["steam:730", "custom:gone.exe"] }));
+        assert!(!old.enabled);
+        assert_eq!(old.custom.len(), 1);
+        assert_eq!(old.hidden_ids(), ["steam:730", "custom:gone.exe"]);
+        let mut next = Settings::from_json(&json!({ "hidden": [{ "id": "steam:730", "name": "CS", "steamAppId": 730 }, { "id": "custom:gone.exe", "name": "x" }, "steam:42"] }));
+        assert!(next.enabled);
+        next.clean_hidden();
+        assert!(next.resolve_hidden_names(&HashMap::new()));
+        assert!(!next.resolve_hidden_names(&HashMap::new()), "stable");
+        assert_eq!(
+            serde_json::to_value(&next).unwrap(),
+            json!({ "enabled": true, "custom": [], "hidden": [{ "id": "steam:730", "name": "CS", "steamAppId": 730 }, { "id": "steam:42", "name": "", "steamAppId": 42 }] })
+        );
+        assert!(Settings::from_json(&Value::Null).enabled);
+    }
 }

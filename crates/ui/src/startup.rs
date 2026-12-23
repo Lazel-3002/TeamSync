@@ -3,7 +3,7 @@
 //! hardware-acceleration body class, the download-finished toast, the
 //! update-log window and the discovery hint.
 
-use crate::i18n::t;
+use crate::i18n::{t, tv};
 use crate::{bridge, dom, toast};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -43,14 +43,16 @@ fn render_update_btn() {
     dom::set_attr(&btn, "data-state", &s);
     let ver = st["version"].as_str().map(|v| format!(" v{v}")).unwrap_or_default();
     let pct = st["percent"].as_f64().unwrap_or(0.0).clamp(0.0, 100.0).round();
-    let (ic, label, tip) = match s.as_str() {
-        "checking" => ("refresh", "Bakılıyor".to_string(), "Yeni sürüm denetleniyor".to_string()),
-        "downloading" => ("download", format!("%{pct}"), format!("Yeni sürüm indiriliyor{ver} (%{pct})")),
-        "downloaded" => ("install", "Yükle".into(), format!("Yeni sürüm hazır{ver} — tıkla, kurup yeniden başlatsın")),
-        "none" => ("check", "Güncel".into(), "En güncel sürümü kullanıyorsun".into()),
-        "error" => ("alert", "Tekrar".into(), "Güncelleme denetlenemedi — tekrar denemek için tıkla".into()),
-        _ => ("refresh", "Güncelle".into(), "Güncellemeleri denetle".into()),
+    let (ic, key) = match s.as_str() {
+        "checking" => ("refresh", "checking"),
+        "downloading" => ("download", "downloading"),
+        "downloaded" => ("install", "ready"),
+        "none" => ("check", "current"),
+        "error" => ("alert", "retry"),
+        _ => ("refresh", "idle"),
     };
+    let label = dom::esc(&tv(&format!("update.{key}"), &[("percent", &pct)]));
+    let tip = tv(&format!("update.{key}Tip"), &[("version", &ver), ("percent", &pct)]);
     let ring = if s == "downloading" {
         format!(
             r#"<svg class="rail-update-ring" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13" class="ring-bg"/><circle cx="16" cy="16" r="13" class="ring-fg" stroke-dasharray="{:.2}" stroke-dashoffset="{:.2}"/></svg>"#,
@@ -77,6 +79,11 @@ fn render_update_btn() {
         });
         UPDATE.with(|u| u.borrow_mut().1 = t);
     }
+}
+
+/// Dil değişti: düğmenin yazıları yeniden çizilir.
+pub fn refresh_locale() {
+    render_update_btn();
 }
 
 fn apply_status(v: Value) {
@@ -157,7 +164,7 @@ pub fn init() {
     dom::spawn(async {
         // The real address is never shown (privacy); only the discovery hint.
         if bridge::get_local_ips().await.as_array().is_some_and(|a| !a.is_empty()) {
-            dom::set_html_id("my-ip", &format!("🌐 {}", dom::esc(&t("network.discoveryHint"))));
+            dom::set_html_id("my-ip", &format!("{} {}", crate::shell::ui::icon("globe", 14), dom::esc(&t("network.discoveryHint"))));
         }
     });
 }

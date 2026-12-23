@@ -8,6 +8,7 @@ use crate::{bridge, dom, state, storage};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use wasm_bindgen::JsCast;
 
 const IDLE_KEY: &str = "teamsync_auto_idle_minutes";
 const VALID: &[&str] = &["online", "idle", "dnd", "invisible"];
@@ -30,7 +31,11 @@ pub struct Custom {
     pub t: String,
     pub e: String,
     pub until: Option<f64>,
+    /// Seçilen temizleme kuralı (düzenleme penceresi aynı seçimle açılsın).
+    pub clear: Option<String>,
 }
+
+const CUSTOM_CLEAR: &[&str] = &["30m", "1h", "4h", "today", "never"];
 
 #[derive(Default)]
 struct Mine {
@@ -69,7 +74,12 @@ pub fn sanitize_custom(raw: &Value, keep_until: bool) -> Option<Custom> {
     if text.is_empty() && emoji.is_empty() {
         return None;
     }
-    Some(Custom { t: text, e: emoji, until: if keep_until { raw["until"].as_f64() } else { None } })
+    Some(Custom {
+        t: text,
+        e: emoji,
+        until: if keep_until { raw["until"].as_f64() } else { None },
+        clear: raw["clear"].as_str().filter(|c| keep_until && CUSTOM_CLEAR.contains(c)).map(str::to_string),
+    })
 }
 
 fn load() {
@@ -98,7 +108,13 @@ fn save() {
         json!({
             "status": m.status,
             "until": m.until,
-            "custom": m.custom.as_ref().map(|c| json!({ "t": c.t, "e": c.e, "until": c.until }))
+            "custom": m.custom.as_ref().map(|c| {
+                let mut o = json!({ "t": c.t, "e": c.e, "until": c.until });
+                if let Some(k) = &c.clear {
+                    o["clear"] = json!(k);
+                }
+                o
+            })
         })
     });
     storage::set_json(&key(&fid), &v);
@@ -129,6 +145,9 @@ fn expire() -> bool {
     });
     if changed {
         save();
+        // Süreyi hangi çağrı doldurursa doldursun ekran yenilensin; çizim
+        // ortasında tetiklenmesin diye ertelenir.
+        dom::spawn(async { emit("ts:status", None) });
     }
     changed
 }
@@ -159,7 +178,7 @@ pub fn is_invisible() -> bool {
 pub fn custom_active() -> Option<Custom> {
     ensure_loaded();
     expire();
-    ME.with(|m| m.borrow().custom.clone()).map(|c| Custom { until: None, ..c })
+    ME.with(|m| m.borrow().custom.clone()).map(|c| Custom { until: None, clear: None, ..c })
 }
 
 pub fn until() -> Option<f64> {
@@ -235,6 +254,7 @@ pub fn set_custom(text: &str, emoji: &str, clear: &str) {
             "today" => Some(end_of_today()),
             _ => None,
         };
+        c.clear = Some(if CUSTOM_CLEAR.contains(&clear) { clear } else { "never" }.to_string());
         c
     });
     ME.with(|m| m.borrow_mut().custom = c);
@@ -409,7 +429,7 @@ pub fn open_custom_dialog() {
       <div class="mcard ts-cs-card" role="dialog" aria-modal="true">
         <h3>{}</h3>
         <div class="ts-cs-row">
-          <input class="ts-cs-emoji" maxlength="8" value="{}" placeholder="🙂" aria-label="{}" />
+          <input class="ts-cs-emoji" maxlength="8" value="{}" placeholder="{}" aria-label="{}" />
           <input class="ts-cs-text" maxlength="128" value="{}" placeholder="{}" />
         </div>
         <label class="ts-cs-label">{}</label>
@@ -429,6 +449,7 @@ pub fn open_custom_dialog() {
         esc(&t("status.customTitle")),
         esc(&cur.e),
         esc(&t("status.customEmoji")),
+        esc(&t("status.customEmoji")),
         esc(&cur.t),
         esc(&t("status.customPlaceholder")),
         esc(&t("status.clearAfter")),
@@ -442,6 +463,13 @@ pub fn open_custom_dialog() {
         esc(&t("common.save")),
     ));
     let _ = dom::body().append_child(&overlay);
+    // "Hiçbir zaman" seçili durum düzenlenince sessizce bugüne düşmesin.
+    if let Some(saved) = ME.with(|m| m.borrow().custom.clone()) {
+        let key = saved.clear.unwrap_or_else(|| if saved.until.is_some() { "today" } else { "never" }.into());
+        if let Some(sel) = dom::qs_in(&overlay, ".ts-cs-clear").and_then(|e| e.dyn_into::<web_sys::HtmlSelectElement>().ok()) {
+            sel.set_value(&key);
+        }
+    }
     let o2 = overlay.clone();
     dom::on_el(&overlay, "mousedown", move |e| {
         if dom::event_target_el(&e).is_some_and(|t| o2.is_same_node(Some(&t))) {
@@ -514,7 +542,6 @@ pub fn init() {
                 publish_now();
             }
             publish_now();
-            emit("ts:status", None);
         }
     });
 }

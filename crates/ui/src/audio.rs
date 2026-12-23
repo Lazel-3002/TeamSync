@@ -24,6 +24,8 @@ const WASM_URL: &str = "rnnoise/teamsync_rnnoise.wasm";
 #[derive(Default, Clone, Copy)]
 pub struct SetupOptions {
     pub force_system_suppression: bool,
+    /// Odaya giriş: mikrofon açılamıyorsa hata yerine sessiz parça kullanılır.
+    pub allow_silent: bool,
 }
 
 #[derive(Default)]
@@ -41,12 +43,19 @@ struct Local {
     echo_shield: bool,
     applying: bool,
     device_change_hooked: bool,
+    /// Odaya mikrofonsuz girildi: ses parçası sessiz bir yer tutucu.
+    mic_missing: bool,
+    speaker_toast_at: f64,
 }
 
 thread_local! {
     static L: RefCell<Local> = RefCell::new(Local::default());
     static VU: dom::Interval = const { dom::Interval::new() };
+    static MIC_RETURN: dom::Timer = const { dom::Timer::new() };
+    static DEVICE_LIST: dom::Timer = const { dom::Timer::new() };
 }
+
+const GATE_HOLD_MS: f64 = 250.0;
 
 pub fn gate_ctx() -> Option<AudioContext> {
     L.with(|l| l.borrow().gate_ctx.clone())
@@ -211,6 +220,95 @@ pub fn setup_local_audio(opts: SetupOptions) -> std::pin::Pin<Box<dyn std::futur
     })
 }
 
+fn mic_track(raw: &MediaStream) -> Option<MediaStreamTrack> {
+    raw.get_audio_tracks().get(0).dyn_into().ok()
+}
+
+fn is_current_raw(raw: &MediaStream) -> bool {
+    raw_mic_stream().is_some_and(|r| r == *raw)
+}
+
+async fn rebuild_local_audio() -> Result<(), JsValue> {
+    setup_local_audio_inner(SetupOptions::default()).await?;
+    setup_vu_meter();
+    Ok(())
+}
+
+/// USB/Bluetooth kulaklık çıkarılınca ya da yeniden bağlanınca mikrofon parçası
+/// 'ended' olur ve karşı taraf hiçbir şey duymaz: zincir yeniden kurulur, yeni
+/// parça bağlantılara replaceTrack ile verilir. (Kendi `stop()` çağrılarımız
+/// 'ended' tetiklemez.)
+fn watch_mic_ended(raw: &MediaStream) {
+    hook_device_changes();
+    let Some(track) = mic_track(raw) else { return };
+    let raw = Clone::clone(raw);
+    dom::on_el(track.as_ref(), "ended", move |_| {
+        let raw = Clone::clone(&raw);
+        dom::spawn(async move {
+            dom::sleep(800).await;
+            for attempt in 1..=5 {
+                if !is_current_raw(&raw) || !crate::room::in_room() {
+                    return;
+                }
+                crate::warn!("microphone stopped, reopening (attempt {attempt})");
+                match rebuild_local_audio().await {
+                    Ok(()) => return,
+                    Err(e) => crate::warn!("microphone could not be reopened: {}", js::js_err(e)),
+                }
+                dom::sleep(2000 * attempt).await;
+            }
+        });
+    });
+}
+
+/// Aygıt listesi değişti: hoparlör yeniden uygulanır, listeler tazelenir; kayıtlı
+/// mikrofon geri geldiyse ya da elde çalışan mikrofon yoksa zincir kurulur.
+fn hook_device_changes() {
+    if L.with(|l| std::mem::replace(&mut l.borrow_mut().device_change_hooked, true)) {
+        return;
+    }
+    let Ok(md) = dom::window().navigator().media_devices() else { return };
+    dom::on_el(md.as_ref(), "devicechange", |_| {
+        apply_speaker_to_all();
+        DEVICE_LIST.with(|t| t.set(600, || dom::spawn(fill_device_lists())));
+        MIC_RETURN.with(|t| t.set(1000, || dom::spawn(return_to_wanted_mic())));
+    });
+}
+
+async fn return_to_wanted_mic() {
+    if !crate::room::in_room() {
+        return;
+    }
+    let Some(raw) = raw_mic_stream() else { return };
+    let missing = L.with(|l| l.borrow().mic_missing);
+    let track = mic_track(&raw);
+    let dead = missing || track.as_ref().is_none_or(|t| t.ready_state() == MediaStreamTrackState::Ended);
+    let devices = enumerate_devices().await;
+    let mics = || devices.iter().filter(|d| d.kind() == MediaDeviceKind::Audioinput);
+    if dead {
+        if mics().next().is_none() {
+            return;
+        }
+    } else {
+        let wanted = wanted_mic();
+        let current = track.map(|t| js::get_str(&t.get_settings(), "deviceId").unwrap_or_default()).unwrap_or_default();
+        if wanted.is_empty() || wanted == "default" || current == wanted || !mics().any(|d| d.device_id() == wanted) {
+            return;
+        }
+    }
+    if !is_current_raw(&raw) {
+        return;
+    }
+    if let Err(e) = rebuild_local_audio().await {
+        crate::warn!("could not switch to the saved microphone: {}", js::js_err(e));
+    }
+}
+
+fn wanted_mic() -> String {
+    let shown = dom::by_id_as::<HtmlSelectElement>("mic-select").map(|s| s.value()).unwrap_or_default();
+    settings::active_mic_device_id(&shown)
+}
+
 /// Same as `setup_local_audio` but reports getUserMedia failures.
 pub async fn try_setup_local_audio(opts: SetupOptions) -> Result<(), JsValue> {
     setup_local_audio_inner(opts).await
@@ -243,9 +341,7 @@ async fn setup_local_audio_inner(opts: SetupOptions) -> Result<(), JsValue> {
         stop_stream(&r);
     }
 
-    let sel_value = dom::by_id_as::<HtmlSelectElement>("mic-select").map(|s| s.value()).unwrap_or_default();
-    let selected_mic = settings::active_mic_device_id(&sel_value);
-
+    let selected_mic = wanted_mic();
     let mut use_rnnoise = use_ai && !force_system && rnnoise_supported();
     if use_ai && !use_rnnoise && !force_system {
         state::with_mut(|s| s.rnnoise_status = "fallback".into());
@@ -259,30 +355,44 @@ async fn setup_local_audio_inner(opts: SetupOptions) -> Result<(), JsValue> {
     }
 
     let system_processing = use_ai && !use_rnnoise;
-    let raw = match get_user_media_audio(&audio_constraints(
-        (!selected_mic.is_empty()).then_some(selected_mic.as_str()),
-        system_processing,
-    ))
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            if selected_mic.is_empty() {
-                return Err(e);
-            }
-            storage::remove(settings::USER_MIC_DEVICE_KEY);
-            get_user_media_audio(&audio_constraints(None, system_processing)).await?
-        }
-    };
+    let mut opened = get_user_media_audio(&audio_constraints((!selected_mic.is_empty()).then_some(selected_mic.as_str()), system_processing)).await;
+    if opened.is_err() && !selected_mic.is_empty() {
+        // Seçili mikrofon şu an açılamıyor: bu aramada varsayılan kullanılır ama
+        // seçim SİLİNMEZ; aygıt geri gelince ona dönülür.
+        opened = get_user_media_audio(&audio_constraints(None, system_processing)).await;
+    }
     if !current() {
-        stop_stream(&raw);
+        if let Ok(raw) = &opened {
+            stop_stream(raw);
+        }
         return Ok(());
     }
-    L.with(|l| l.borrow_mut().raw_mic = Some(raw.clone()));
+    if let (Err(e), false) = (&opened, opts.allow_silent) {
+        return Err(e.clone());
+    }
 
     let ctx = new_gate_ctx();
     resume_if_suspended(&ctx);
-    L.with(|l| l.borrow_mut().gate_ctx = Some(ctx.clone()));
+    // Mikrofonu olmayan biri de odaya girip dinleyebilsin: sessiz bir parça
+    // bağlantının ses/görüntü satırlarını yine doğru sırada kurar.
+    let (raw, missing) = match opened {
+        Ok(raw) => (raw, false),
+        Err(e) => {
+            crate::warn!("no microphone, joining silently: {}", js::js_err(e));
+            (ctx.create_media_stream_destination()?.stream(), true)
+        }
+    };
+    if missing {
+        use_rnnoise = false;
+        toast::warn(&t("toast.micMissing"));
+    }
+    L.with(|l| {
+        let mut l = l.borrow_mut();
+        l.raw_mic = Some(Clone::clone(&raw));
+        l.gate_ctx = Some(ctx.clone());
+        l.mic_missing = missing;
+    });
+    watch_mic_ended(&raw);
     let src = ctx.create_media_stream_source(&raw)?;
     let vu = ctx.create_analyser()?;
     vu.set_fft_size(512);
@@ -320,7 +430,7 @@ async fn setup_local_audio_inner(opts: SetupOptions) -> Result<(), JsValue> {
             toast::warn(&t("toast.rnnoiseStopped"));
             dom::set_timeout(0, move || {
                 if current() {
-                    dom::spawn(setup_local_audio(SetupOptions { force_system_suppression: true }));
+                    dom::spawn(setup_local_audio(SetupOptions { force_system_suppression: true, ..Default::default() }));
                 }
             });
         };
@@ -351,10 +461,8 @@ async fn setup_local_audio_inner(opts: SetupOptions) -> Result<(), JsValue> {
                 if first {
                     toast::warn(&t("toast.rnnoiseStartFailed"));
                 }
-                use_rnnoise = false;
-                let _ = use_rnnoise;
                 if current() {
-                    setup_local_audio(SetupOptions { force_system_suppression: true }).await;
+                    setup_local_audio(SetupOptions { force_system_suppression: true, ..opts }).await;
                 }
                 return Ok(());
             }
@@ -386,7 +494,7 @@ async fn setup_local_audio_inner(opts: SetupOptions) -> Result<(), JsValue> {
         last = mic_vol.clone().into();
     }
     let processed = dest.stream();
-    state::with_mut(|s| s.processed_stream = Some(processed.clone()));
+    state::with_mut(|s| s.processed_stream = Some(Clone::clone(&processed)));
 
     // A disabled 1×1 canvas track keeps a video m-line available for later
     // renegotiation-free replaceTrack (camera/screen).
@@ -404,7 +512,7 @@ async fn setup_local_audio_inner(opts: SetupOptions) -> Result<(), JsValue> {
             final_stream.add_track(&vt);
         }
     }
-    state::with_mut(|s| s.local_stream = Some(final_stream.clone()));
+    state::with_mut(|s| s.local_stream = Some(Clone::clone(&final_stream)));
 
     let ui = ctx.create_analyser()?;
     ui.set_fft_size(512);
@@ -439,6 +547,9 @@ async fn setup_local_audio_inner(opts: SetupOptions) -> Result<(), JsValue> {
             stop_stream(&prev);
         }
     }
+    if let Some(track) = mic_track(&final_stream) {
+        crate::screen::recording_add_track(&track); // süren kayıt yeni parçayla devam etsin
+    }
     if !state::with(|s| s.mic_enabled) {
         set_tracks_enabled(&final_stream, true, false);
         set_tracks_enabled(&raw, true, false);
@@ -456,6 +567,7 @@ pub fn teardown_local_audio() {
         l.gate_gain = None;
         l.nodes.clear();
         l.speaking_locally = false;
+        l.mic_missing = false;
         (l.raw_mic.take(), l.gate_ctx.take())
     });
     if let Some(r) = raw {
@@ -497,10 +609,17 @@ pub fn close_preview_graph() {
 /// Founder toggle: rebuild the chain and replaceTrack without dropping calls.
 /// Rapid toggles coalesce; the last requested value always wins.
 pub async fn apply_room_noise_suppression(enabled: bool) {
-    state::with_mut(|s| s.use_ai = enabled);
+    let changed = state::with_mut(|s| std::mem::replace(&mut s.use_ai, enabled) != enabled);
     dom::set_checked("founder-noise-suppression", enabled);
     let active = || state::with(|s| !s.room.is_empty() && s.local_stream.is_some());
     if !active() {
+        return;
+    }
+    // Ayar değişmediyse ve mikrofon sağlamsa zincire dokunulmaz: aramadayken
+    // Ayarlar'da herhangi bir şeyi kaydetmek sesi kısa süre kesiyordu. Yedek
+    // filtredeyken yeniden denenir.
+    let live = raw_mic_stream().and_then(|r| mic_track(&r)).is_some_and(|t| t.ready_state() == MediaStreamTrackState::Live);
+    if !changed && live && state::with(|s| s.rnnoise_status != "fallback") {
         return;
     }
     if L.with(|l| std::mem::replace(&mut l.borrow_mut().applying, true)) {
@@ -541,6 +660,7 @@ struct VuCache {
     last_db: String,
     last_gate_target: f32,
     last_gate_node: Option<GainNode>,
+    gate_hold_until: f64,
     last_meter: i32,
     last_ui_active: bool,
 }
@@ -573,7 +693,12 @@ pub fn setup_vu_meter() {
             c.last_meter = -1;
             settings::update_settings_mic_meter(0.0);
         }
-        let speaking = pct > threshold;
+        // Kapı kapanmadan önce kısa süre bekler: hece sonları kesilmesin.
+        let now = dom::now();
+        if pct > threshold {
+            c.gate_hold_until = now + GATE_HOLD_MS;
+        }
+        let speaking = now < c.gate_hold_until;
         // Echo shield: duck the mic while someone else talks (their audio may
         // leak from our speakers); loud barge-in is not ducked.
         let echo_duck = echo_shield() && speaking_peers && pct < threshold + 15.0;
@@ -650,10 +775,22 @@ pub fn apply_speaker_to(el: &HtmlMediaElement) {
         if let Err(e) = r {
             crate::warn!("setSinkId failed, falling back to the default speaker: {}", js::js_err(e));
             if !id.is_empty() {
-                storage::remove(settings::USER_SPEAKER_DEVICE_KEY);
+                // Seçim SİLİNMEZ: Bluetooth kulaklık yeniden bağlanırken kısa süre
+                // görünmeyebilir; geri gelince 'devicechange' onu yeniden uygular.
                 settings::clear_speaker_preview();
                 let _ = js::call_async(el.as_ref(), "setSinkId", &[JsValue::from_str("")]).await;
-                toast::warn(&t("toast.audioDeviceNotFound"));
+                let now = dom::now();
+                let due = L.with(|l| {
+                    let mut l = l.borrow_mut();
+                    let due = now - l.speaker_toast_at > 10_000.0;
+                    if due {
+                        l.speaker_toast_at = now;
+                    }
+                    due
+                });
+                if due {
+                    toast::warn(&t("toast.audioDeviceNotFound"));
+                }
             }
         }
     });
@@ -679,12 +816,22 @@ fn select_has(sel: &HtmlSelectElement, v: &str) -> bool {
     (0..opts.length()).any(|i| opts.item(i).and_then(|o| o.dyn_into::<HtmlOptionElement>().ok()).is_some_and(|o| o.value() == v))
 }
 
-pub async fn setup_device_list() {
+/// Oda içindeki aygıt listeleri; kayıtlı aygıt şu an takılı olmasa da seçim silinmez.
+async fn fill_device_lists() {
     let devices = enumerate_devices().await;
-    let sel = dom::by_id_as::<HtmlSelectElement>("mic-select");
-    let saved_mic = storage::get(settings::USER_MIC_DEVICE_KEY).unwrap_or_default();
-    settings::fill_audio_device_select(sel.as_ref(), &devices, MediaDeviceKind::Audioinput, &t("settings.defaultMicrophone"), &saved_mic);
-    if let Some(sel) = sel {
+    for (id, kind, label, key) in [
+        ("mic-select", MediaDeviceKind::Audioinput, "settings.defaultMicrophone", settings::USER_MIC_DEVICE_KEY),
+        ("speaker-select", MediaDeviceKind::Audiooutput, "settings.defaultSpeaker", settings::USER_SPEAKER_DEVICE_KEY),
+    ] {
+        let saved = storage::get(key).unwrap_or_default();
+        settings::fill_audio_device_select(dom::by_id_as::<HtmlSelectElement>(id).as_ref(), &devices, kind, &t(label), &saved);
+    }
+    settings::populate_settings_audio_devices().await;
+}
+
+pub async fn setup_device_list() {
+    fill_device_lists().await;
+    if let Some(sel) = dom::by_id_as::<HtmlSelectElement>("mic-select") {
         let s2 = sel.clone();
         let cb = Closure::<dyn FnMut()>::new(move || {
             settings::clear_mic_preview();
@@ -711,11 +858,6 @@ pub async fn setup_device_list() {
     // Output device: echo usually comes from speakers leaking into the mic;
     // picking headphones here stops it.
     if let Some(spk) = dom::by_id_as::<HtmlSelectElement>("speaker-select") {
-        let saved = storage::get(settings::USER_SPEAKER_DEVICE_KEY).unwrap_or_default();
-        settings::fill_audio_device_select(Some(&spk), &devices, MediaDeviceKind::Audiooutput, &t("settings.defaultSpeaker"), &saved);
-        if !saved.is_empty() && !select_has(&spk, &saved) {
-            storage::remove(settings::USER_SPEAKER_DEVICE_KEY);
-        }
         let s2 = spk.clone();
         let cb = Closure::<dyn FnMut()>::new(move || {
             settings::clear_speaker_preview();
@@ -736,13 +878,6 @@ pub async fn setup_device_list() {
         spk.set_onchange(Some(cb.as_ref().unchecked_ref()));
         cb.forget();
         apply_speaker_to_all();
-        // Re-apply sinks on hot-plug: an unplugged headset can leave elements
-        // on a dead output.
-        if !L.with(|l| std::mem::replace(&mut l.borrow_mut().device_change_hooked, true)) {
-            if let Ok(md) = dom::window().navigator().media_devices() {
-                dom::on_el(md.as_ref(), "devicechange", |_| apply_speaker_to_all());
-            }
-        }
     }
-    settings::populate_settings_audio_devices().await;
+    hook_device_changes();
 }

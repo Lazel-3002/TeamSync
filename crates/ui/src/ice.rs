@@ -370,6 +370,39 @@ pub fn shareable_turn() -> Option<Vec<Value>> {
     }
 }
 
+const MAX_SHARED_TURN: usize = 24;
+const MAX_SHARED_HOSTS: usize = 6;
+
+/// Odadaki TÜM üyelerin TURN girdileri birleşik tutulur. Tek yuva varken farklı
+/// TURN'lü iki üyenin hello'ları birbirini eziyor, bağlanamayan eşler her
+/// seferinde yeniden başlatılıyordu. Aynı adres + kullanıcı adı aynı girdidir,
+/// şifresi yerinde güncellenir. `None`: yeni bir şey yok.
+fn merge_turn(mut merged: Vec<Value>, incoming: &[Value]) -> Option<Vec<Value>> {
+    let text = |v: &Value, k: &str| v[k].as_str().unwrap_or("").to_string();
+    let host = |v: &Value| parse_turn_host(&text(v, "urls")).map(|h| h.host).unwrap_or_else(|| text(v, "urls"));
+    let mut hosts: std::collections::HashSet<String> = merged.iter().map(host).collect();
+    let mut changed = false;
+    for s in incoming {
+        let entry = json!({ "urls": text(s, "urls"), "username": text(s, "username"), "credential": text(s, "credential") });
+        if let Some(m) = merged.iter_mut().find(|m| m["urls"] == entry["urls"] && m["username"] == entry["username"]) {
+            if m["credential"] != entry["credential"] {
+                *m = entry;
+                changed = true;
+            }
+            continue;
+        }
+        // Sınır sunucu başınadır: tek hesap aynı sunucu için birkaç taşıma paylaşır.
+        let h = host(&entry);
+        if merged.len() >= MAX_SHARED_TURN || (!hosts.contains(&h) && hosts.len() >= MAX_SHARED_HOSTS) {
+            continue;
+        }
+        hosts.insert(h);
+        merged.push(entry);
+        changed = true;
+    }
+    changed.then_some(merged)
+}
+
 pub fn apply_shared_turn(list: &Value) {
     let Some(arr) = list.as_array() else { return };
     let clean: Vec<Value> = arr
@@ -385,15 +418,9 @@ pub fn apply_shared_turn(list: &Value) {
     if clean.is_empty() {
         return;
     }
-    let ser = Value::Array(clean.clone()).to_string();
-    if state::with(|s| s.shared_turn_serialized == ser) {
-        return;
-    }
+    let Some(merged) = merge_turn(state::with(|s| s.shared_turn.clone()), &clean) else { return };
     crate::log!("TURN config received from the room: {}", clean.iter().filter_map(|s| s["urls"].as_str()).collect::<Vec<_>>().join(", "));
-    state::with_mut(|s| {
-        s.shared_turn = clean;
-        s.shared_turn_serialized = ser;
-    });
+    state::with_mut(|s| s.shared_turn = merged);
     toast::show(&t("toast.turnInfoReceived"), Kind::Info);
     crate::dom::spawn(async {
         resolve_turn_hosts_via_doh().await;
@@ -463,5 +490,19 @@ mod tests {
         assert!(!is_junk_candidate("candidate:1 1 udp 1 192.168.1.2 5000 typ host"));
         assert_eq!(parse_srflx("candidate:2 1 udp 99 5.6.7.8 4000 typ srflx raddr 0.0.0.0 rport 51000").map(|x| x.2), Some("51000".into()));
         assert!(is_cgnat("100.70.1.1") && !is_cgnat("100.200.1.1"));
+    }
+
+    #[test]
+    fn shared_turn_merge() {
+        let e = |u: &str, c: &str| json!({ "urls": u, "username": "k", "credential": c });
+        let a = merge_turn(vec![], &[e("turn:a.example:3478", "1")]).unwrap();
+        // Diğer üyenin sunucusu eklenir, ilkini ezmez.
+        let b = merge_turn(a, &[e("turn:b.example:3478", "2")]).unwrap();
+        assert_eq!(b.len(), 2);
+        assert!(merge_turn(b.clone(), &[e("turn:a.example:3478", "1")]).is_none());
+        let c = merge_turn(b, &[e("turn:a.example:3478", "9")]).unwrap();
+        assert_eq!((c.len(), c[0]["credential"].as_str()), (2, Some("9")));
+        let many: Vec<Value> = (0..10).map(|i| e(&format!("turn:h{i}.example:3478"), "x")).collect();
+        assert_eq!(merge_turn(vec![], &many).unwrap().len(), MAX_SHARED_HOSTS);
     }
 }

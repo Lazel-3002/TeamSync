@@ -9,6 +9,22 @@ use crate::{bridge, dom, focus, rtc, state, toast};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 
+/// Uzak senkronun yerel videoda yarattığı durum; tek seferlik yankı jetonu.
+#[derive(Clone, Copy)]
+struct Echo {
+    paused: bool,
+    t: f64,
+    rate: f64,
+    at: f64,
+}
+
+impl Echo {
+    fn matches(&self, paused: bool, time: f64, now: f64) -> bool {
+        let expected = if self.paused { self.t } else { self.t + (now - self.at) / 1000.0 * self.rate };
+        now - self.at <= 4000.0 && paused == self.paused && (time - expected).abs() <= 3.5
+    }
+}
+
 #[derive(Default)]
 struct Sb {
     host: Option<String>,
@@ -25,7 +41,7 @@ struct Sb {
     last_action_ts: f64,
     last_video_sync_ts: f64,
     last_routine_sync_ts: f64,
-    remote_video_sync_ts: f64,
+    remote_echo: Option<Echo>,
     sync_apply_seq: u64,
     current_url: String,
     bounds: Option<(i64, i64, i64, i64, bool)>,
@@ -258,7 +274,7 @@ fn render_auth_panel() {
             dom::esc(if name.is_empty() { "Bilinmeyen" } else { &name }),
             dom::esc(&id),
             if ok { "#22c55e" } else { "rgba(255,255,255,0.12)" },
-            if ok { "✓ Yetkili" } else { "Yetki Ver" }
+            if ok { "Yetkili" } else { "Yetki Ver" }
         ));
     }
     panel.set_inner_html(&html);
@@ -289,7 +305,12 @@ fn handle_host_left(departed: &str) {
     for c in departed.encode_utf16() {
         h = h.wrapping_mul(31).wrapping_add(c as u32);
     }
-    let successor = cands[(h as usize) % cands.len()].clone();
+    // Lobideki oturumu yalnız üyeler görür: halef, lobi devriyle aynı sırayla.
+    let lobby_next = crate::lobbies::active_lobby().filter(|l| l["activity"] == "sb").and_then(|l| {
+        let players = l["players"].as_array().into_iter().flatten().map(|p| &p["id"]);
+        std::iter::once(&l["hostId"]).chain(players).filter_map(|v| v.as_str()).find(|id| *id != departed && connected(id)).map(str::to_string)
+    });
+    let successor = lobby_next.unwrap_or_else(|| cands[(h as usize) % cands.len()].clone());
     s(|x| {
         x.host = Some(successor.clone());
         if x.started_at == 0.0 {
@@ -298,12 +319,12 @@ fn handle_host_left(departed: &str) {
     });
     if successor == me {
         if card_open() && s(|x| x.joined) {
-            toast::info("👑 Kurucu ayrıldı — Ortak Tarayıcı'nın yeni kurucusu sensin");
+            toast::info("Kurucu ayrıldı — Ortak Tarayıcı'nın yeni kurucusu sensin");
             rtc::broadcast(state_beacon());
         }
     } else if s(|x| x.joined) {
         let name = state::peer(&successor).map(|p| p.borrow().name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "seçildi".into());
-        toast::info(&format!("👑 Kurucu ayrıldı — yeni kurucu: {name}"));
+        toast::info(&format!("Kurucu ayrıldı — yeni kurucu: {name}"));
     }
     update_controls_ui();
 }
@@ -540,7 +561,7 @@ body.ai-sfw-active ytd-rich-grid-renderer > #contents {{ display: flex !importan
       if (node.tagName && node.tagName.includes('RENDERER')) {{
         const del = document.createElement('div');
         del.style.cssText = 'padding:10px;text-align:center;color:#ef4444;font-size:12px;font-weight:bold;';
-        del.textContent = '🛡️ AI Tarafından Silindi';
+        del.textContent = 'AI Tarafından Silindi';
         node.replaceChildren(del);
         node.classList.add('ai-sfw-hidden');
       }} else node.classList.add('ai-sfw-blur');
@@ -550,12 +571,12 @@ body.ai-sfw-active ytd-rich-grid-renderer > #contents {{ display: flex !importan
     const overlay = document.createElement('div');
     overlay.id = 'ai-scan-overlay';
     const line = (t, css) => {{ const d = document.createElement('div'); d.style.cssText = css; d.textContent = t; return d; }};
-    overlay.append(line('🛡️ Aile Dostu Yapay Zeka — Analiz Ediyor...', 'margin-bottom:20px; text-align:center;'), line('(İçerik Taranıyor)', 'font-size:16px;color:#aaa;'));
+    overlay.append(line('Aile Dostu Yapay Zeka — Analiz Ediyor...', 'margin-bottom:20px; text-align:center;'), line('(İçerik Taranıyor)', 'font-size:16px;color:#aaa;'));
     document.body.appendChild(overlay);
     setTimeout(() => {{ try {{
       const t = document.querySelector('h1, h2.title');
       if (t && t.innerText && badWords.some(w => t.innerText.toLocaleLowerCase('tr-TR').includes(w))) {{
-        overlay.replaceChildren(line('🚫 Bu Video Yapay Zeka Tarafından Engellendi.', 'color:#ef4444; text-align:center;'), line('(Sakıncalı İçerik)', 'font-size:16px;'));
+        overlay.replaceChildren(line('Bu Video Yapay Zeka Tarafından Engellendi.', 'color:#ef4444; text-align:center;'), line('(Sakıncalı İçerik)', 'font-size:16px;'));
         const v = document.querySelector('video'); if (v) v.remove();
         return;
       }}
@@ -610,6 +631,7 @@ fn on_dom_ready() {
 fn on_local_nav(url: &str, user: bool) {
     s(|x| {
         x.last_video = None;
+        x.remote_echo = None;
         x.last_action_ts = 0.0;
         x.current_url = url.to_string();
     });
@@ -709,11 +731,13 @@ async fn tick() {
     }
     let (paused, time, rate) = (v["paused"].as_bool().unwrap_or(true), v["currentTime"].as_f64().unwrap_or(0.0), v["rate"].as_f64().unwrap_or(1.0));
     let probe = s(|x| x.last_video.replace((paused, time, rate, now)));
-    let echoing = now - s(|x| x.remote_video_sync_ts) < 1500.0;
     if let Some((pp, pt, pr, pw)) = probe {
-        if !echoing && can_interact() {
+        if can_interact() {
             let expected = if pp { pt } else { pt + ((now - pw) / 1000.0) * pr };
-            if pp != paused || (time - expected).abs() > 3.5 {
+            // Uzak komutun beklenen durumuna uyan ilk değişim yankıdır; uymayan
+            // her değişim gerçek bir eylemdir (eski 1,5 sn'lik pencere hemen
+            // ardından basılan duraklatmayı da yutuyordu).
+            if (pp != paused || (time - expected).abs() > 3.5) && !s(|x| x.remote_echo.take()).is_some_and(|e| e.matches(paused, time, now)) {
                 s(|x| {
                     x.last_video_sync_ts = now;
                     x.last_action_ts = now;
@@ -733,23 +757,42 @@ fn apply_video_sync(time: f64, paused: bool, routine: bool, tolerance: f64, recv
         return;
     }
     let target = time + if paused { 0.0 } else { (dom::now() - recv) / 1000.0 };
+    // Rutin için: video son yoklamadan sapmışsa yerelde henüz yayınlanmamış bir
+    // eylem var demektir; rutin onu ezmesin.
+    let probe = match s(|x| x.last_video).filter(|_| routine) {
+        Some((p, t, r, at)) => json!({ "paused": p, "currentTime": t, "rate": r, "wallTs": at }),
+        None => Value::Null,
+    };
     let script = format!(
         r#"(() => {{
   if (document.querySelector('.ad-showing, .ad-interrupting, .ytp-ad-player-overlay')) return 'retry';
   const v = document.querySelector('video');
   if (!v) return 'retry';
   if ({routine} && Date.now() - (window.__sbLastUserAction || 0) < 6000) return false;
+  const probe = {probe};
+  if (probe) {{
+    if (v.paused !== probe.paused) return false;
+    const exp = probe.paused ? probe.currentTime : probe.currentTime + ((Date.now() - probe.wallTs) / 1000) * probe.rate;
+    if (Math.abs(v.currentTime - exp) > 3.5) return false;
+  }}
   window.__sbApplying = Date.now();
   let changed = false;
   if (Math.abs(v.currentTime - {target}) > {tolerance}) {{ v.currentTime = {target}; changed = true; }}
   if ({paused} && !v.paused) {{ v.pause(); changed = true; }}
   if (!{paused} && v.paused) {{ v.play().catch(() => {{}}); changed = true; }}
-  return changed;
+  if (!changed) return false;
+  return {{ paused: !!v.paused, t: Number(v.currentTime), rate: v.playbackRate || 1 }};
 }})()"#
     );
     dom::spawn(async move {
         match eval(&script).await {
-            Value::Bool(true) => s(|x| x.remote_video_sync_ts = dom::now()),
+            Value::Object(r) => {
+                if let Some(t) = r.get("t").and_then(Value::as_f64).filter(|t| t.is_finite()) {
+                    let paused = r.get("paused").and_then(Value::as_bool).unwrap_or(false);
+                    let rate = r.get("rate").and_then(Value::as_f64).unwrap_or(1.0);
+                    s(|x| x.remote_echo = Some(Echo { paused, t, rate, at: dom::now() }));
+                }
+            }
             Value::String(r) if r == "retry" && attempt < 15 => {
                 dom::set_timeout(1000, move || apply_video_sync(time, paused, routine, tolerance, recv, seq, attempt + 1));
             }
@@ -771,7 +814,8 @@ pub fn handle_message(peer_id: &str, msg: &Value) {
     match msg["type"].as_str().unwrap_or("") {
         ty @ ("sb-start" | "sb-state") => {
             let host = msg["host"].as_str().unwrap_or("").to_string();
-            if host == me {
+            // Host yalnızca kendini duyurabilir.
+            if host == me || host != peer_id {
                 return;
             }
             // Two hosts (both opened at once / sb-start lost): the earlier
@@ -812,9 +856,9 @@ pub fn handle_message(peer_id: &str, msg: &Value) {
             let can_now = can_interact();
             if s(|x| x.joined) && can_now != could_before {
                 if can_now {
-                    toast::info("🔓 Ortak Tarayıcı'da yetkilendirildin");
+                    toast::info("Ortak Tarayıcı'da yetkilendirildin");
                 } else {
-                    toast::warn("🔒 Ortak Tarayıcı yetkin alındı");
+                    toast::warn("Ortak Tarayıcı yetkin alındı");
                 }
             }
             update_controls_ui();
@@ -845,9 +889,9 @@ pub fn handle_message(peer_id: &str, msg: &Value) {
             let can_now = can_interact();
             if s(|x| x.joined) && can_now != could_before {
                 if can_now {
-                    toast::info("🔓 Ortak Tarayıcı'da yetkilendirildin — artık tıklayıp yazabilirsin");
+                    toast::info("Ortak Tarayıcı'da yetkilendirildin — artık tıklayıp yazabilirsin");
                 } else {
-                    toast::warn("🔒 Ortak Tarayıcı yetkin alındı");
+                    toast::warn("Ortak Tarayıcı yetkin alındı");
                 }
             }
             update_controls_ui();
@@ -957,9 +1001,9 @@ pub fn init() {
                 was
             });
             if was {
-                toast::warn(&format!("🔒 {name} yetkisi alındı"));
+                toast::warn(&format!("{name} yetkisi alındı"));
             } else {
-                toast::info(&format!("🔓 {name} yetkilendirildi"));
+                toast::info(&format!("{name} yetkilendirildi"));
             }
             broadcast_auth();
             render_auth_panel();
@@ -974,7 +1018,7 @@ pub fn init() {
     });
     dom::on_click("sb-guard", |e| {
         e.stop_propagation();
-        toast::warn("🔒 Etkileşim için kurucudan yetki almalısın");
+        toast::warn("Etkileşim için kurucudan yetki almalısın");
     });
     // Hidden to the tray: mute the page (never unmute a closed card).
     bridge::listen("window-visibility", |v| {
@@ -1010,7 +1054,7 @@ pub fn init() {
     dom::on_click("sb-go", move |e| {
         e.stop_propagation();
         if !can_interact() {
-            toast::warn("🔒 Gezinmek için kurucudan yetki almalısın");
+            toast::warn("Gezinmek için kurucudan yetki almalısın");
             return;
         }
         let raw = dom::value("sb-url").trim().to_string();

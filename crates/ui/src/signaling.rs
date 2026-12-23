@@ -4,6 +4,7 @@
 //! room messages relayed for peers whose data channel is not open.
 
 use crate::dom;
+use crate::moderation::{self, id_set};
 use crate::mqtt::{self, Client, PubOpts};
 use crate::rtc;
 use crate::state;
@@ -50,24 +51,6 @@ pub fn stop() {
     }
 }
 
-/// A founder claim is only accepted when no founder is known, the claimant
-/// already is the founder, or the known founder has left the room. A room id
-/// alone must not let anyone take the founder's powers.
-pub fn accept_founder_claim(id: &str) -> bool {
-    if !is_valid_peer_id(id) || id == state::my_id() {
-        return false;
-    }
-    state::with(|s| {
-        if s.is_room_founder {
-            return false;
-        }
-        match &s.founder_id {
-            None => true,
-            Some(f) if f == id => true,
-            Some(f) => !s.peers.contains_key(f),
-        }
-    })
-}
 
 pub fn send_internet_signal(target: &str, signal: &Value) {
     let (room, my_id, my_name) = state::with(|s| (s.room.clone(), s.my_id.clone(), s.my_name.clone()));
@@ -95,7 +78,9 @@ fn hello_payload() -> Value {
             s["sfwChatBanEnabled"] = json!(st.sfw_chat_ban_enabled);
             s["sfwChatBanThreshold"] = json!(st.sfw_chat_ban_threshold);
             s["chatBannedIds"] = json!(st.chat_banned_ids.iter().collect::<Vec<_>>());
-            s["roomName"] = json!(st.room_name.as_deref().map(teamsync_core::filter::censor));
+            // Aile dostu odada ad zaten sansürlü tutulur; diğerlerinde olduğu
+            // gibi gider (eskiden katılanlar başka bir oda adı görüyordu).
+            s["roomName"] = json!(st.room_name);
             s["moderators"] = json!(st.moderators.iter().collect::<Vec<_>>());
             s["bannedIds"] = json!(st.banned_ids.iter().collect::<Vec<_>>());
             s["serverMutedIds"] = json!(st.server_muted_ids.iter().collect::<Vec<_>>());
@@ -183,9 +168,8 @@ fn on_message(topic: &str, payload: &mqtt::Payload) {
                         ip: "internet".into(),
                         avatar,
                         is_founder: founder,
-                        is_moderator: false,
-                        friend_id: None,
-                        joined_at: 0.0,
+                        signal: Some(signal.clone()),
+                        ..Default::default()
                     })
                     .await;
                 }
@@ -210,26 +194,20 @@ fn on_message(topic: &str, payload: &mqtt::Payload) {
             if let Some(p) = state::peer(&id) {
                 p.borrow_mut().last_seen = dom::now();
             }
-            crate::messages::handle_data_message(&id, payload.clone());
+            crate::messages::handle_data_message(&id, payload.clone(), crate::messages::Via::Mqtt);
         }
         _ => {}
     }
 }
 
-fn id_set(v: &Value) -> std::collections::HashSet<String> {
-    v.as_array()
-        .map(|a| a.iter().filter_map(|x| x.as_str()).filter(|x| is_valid_peer_id(x)).take(200).map(str::to_string).collect())
-        .unwrap_or_default()
-}
-
 fn on_hello(id: &str, data: &Value) {
-    let founder_claim = data["isRoomFounder"].as_bool().unwrap_or(false) && accept_founder_claim(id);
+    let founder_claim = data["isRoomFounder"].as_bool().unwrap_or(false) && moderation::accepts_hello(id);
     if founder_claim && data["sfwMode"].as_bool() == Some(true) && !state::with(|s| s.sfw_mode) {
         state::with_mut(|s| s.sfw_mode = true);
         crate::chat::load_ai_filter();
     }
     if founder_claim {
-        state::with_mut(|s| s.founder_id = Some(id.to_string()));
+        moderation::hear_hello(id);
         crate::users::refresh_user_role_badge(id);
         if let Some(b) = data["sfwChatBanEnabled"].as_bool() {
             state::with_mut(|s| s.sfw_chat_ban_enabled = b);
@@ -242,11 +220,10 @@ fn on_hello(id: &str, data: &Value) {
             state::with_mut(|s| s.chat_banned_ids = set);
         }
         if let Some(name) = data["roomName"].as_str().filter(|n| !n.is_empty()) {
-            let (founder, cur, sfw, locked) = state::with(|s| (s.is_room_founder, s.room_name.clone(), s.sfw_mode, s.crypto_key.is_some()));
-            if !founder && cur.as_deref() != Some(name) {
-                let shown = if sfw { teamsync_core::filter::censor(name) } else { name.to_string() };
-                state::with_mut(|s| s.room_name = Some(shown.clone()));
-                dom::set_text_id("room-title", &format!("# {shown}{}", if locked { " 🔒" } else { "" }));
+            let (founder, cur, sfw) = state::with(|s| (s.is_room_founder, s.room_name.clone(), s.sfw_mode));
+            let shown = if sfw { teamsync_core::filter::censor(name) } else { name.chars().take(200).collect() };
+            if !founder && cur.as_deref() != Some(shown.as_str()) {
+                crate::room::set_room_name(&shown);
             }
         }
         if data["moderators"].is_array() {
@@ -268,12 +245,13 @@ fn on_hello(id: &str, data: &Value) {
         }
         if data["bannedIds"].is_array() {
             let set = id_set(&data["bannedIds"]);
-            let me_banned = set.contains(&state::my_id());
+            let me_banned = state::with(|s| set.contains(&s.my_id) || set.contains(&s.friend_id));
             state::with_mut(|s| s.banned_ids = set);
             if me_banned {
                 crate::room::disconnect_app();
                 dom::set_text_id("error-text", "Bu sunucudan kalıcı olarak yasaklandınız.");
                 dom::show_id("error-modal");
+                return;
             }
         }
         if data["serverMutedIds"].is_array() {
@@ -299,13 +277,14 @@ fn on_hello(id: &str, data: &Value) {
     crate::ice::apply_shared_turn(&data["turn"]);
     let d = rtc::Discovered {
         id: id.to_string(),
-        name: data["name"].as_str().unwrap_or("").to_string(),
+        name: data["name"].as_str().unwrap_or("Bilinmeyen").to_string(),
         ip: "internet".into(),
         avatar: data["avatar"].as_str().map(str::to_string),
         is_founder: data["isRoomFounder"].as_bool().unwrap_or(false),
-        is_moderator: data["isModerator"].as_bool().unwrap_or(false),
         friend_id: data["friendId"].as_str().map(str::to_string),
         joined_at: data["joinedAt"].as_f64().unwrap_or(0.0),
+        plat: data["plat"].as_str().filter(|p| !p.is_empty()).map(|p| p.chars().take(16).collect()),
+        signal: None,
     };
     let presence = data.get("presence").cloned();
     let id2 = id.to_string();

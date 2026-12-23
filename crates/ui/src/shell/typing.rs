@@ -134,14 +134,8 @@ pub fn line_html(text: &str) -> String {
 fn send_dm_typing(fid: &str) {
     let fid = fid.to_string();
     local_activity(&format!("dm:{fid}"), |verb| {
-        if let Some(c) = state::global_mqtt().filter(|c| c.connected()) {
-            let (me, name) = state::with(|s| (s.friend_id.clone(), s.my_name.clone()));
-            c.publish(
-                &format!("teamsync/user/{fid}/events"),
-                &json!({ "type": "dm_typing", "fromId": me, "name": name, "tv": verb }).to_string(),
-                crate::mqtt::PubOpts::default(),
-            );
-        }
+        let (me, name) = state::with(|s| (s.friend_id.clone(), s.my_name.clone()));
+        state::publish_user_event(&fid, &json!({ "type": "dm_typing", "fromId": me, "name": name, "tv": verb }), false);
     });
 }
 

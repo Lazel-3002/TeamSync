@@ -15,6 +15,21 @@ thread_local! {
     static IGNORE_NEXT: Cell<bool> = const { Cell::new(false) };
     static LAST_ACTION: Cell<f64> = const { Cell::new(0.0) };
     static API_LOADING: Cell<bool> = const { Cell::new(false) };
+    /// Karşıdan yüklenen video kendiliğinden başlayınca herkesi 0:00'a sarmasın:
+    /// bu ana kadarki ilk "oynuyor" olayı kullanıcıdan değildir.
+    static AUTO_UNTIL: Cell<f64> = const { Cell::new(0.0) };
+    /// Oynatıcı hazır değilken gelen son konum: (saniye, oynuyor mu, geliş anı).
+    static PENDING: Cell<Option<(f64, bool, f64)>> = const { Cell::new(None) };
+}
+
+fn set_auto(until: f64) {
+    AUTO_UNTIL.with(|a| a.set(until));
+}
+
+/// Karşıdan gelen videoyu yükler.
+fn load_remote(vid: String) {
+    set_auto(dom::now() + 15_000.0);
+    load_video(vid);
 }
 
 /// YouTube IDs are always 11 characters; accepts bare IDs and
@@ -95,14 +110,31 @@ async fn ensure_api() -> bool {
 }
 
 fn on_state_change(ev: JsValue) {
+    let now = dom::now();
+    let data = js::get_f64(&ev, "data").unwrap_or(-1.0) as i32;
+    let auto = AUTO_UNTIL.with(|a| a.get());
+    if auto > 0.0 && (data == PLAYING || data == PAUSED) {
+        set_auto(0.0);
+        let pending = PENDING.with(|p| p.take());
+        // Duraklatma ya da geç gelen oynatma kullanıcınındır: normal yoldan gider.
+        if data == PLAYING && now < auto {
+            IGNORE_NEXT.with(|i| i.set(false));
+            if let Some((time, playing, at)) = pending {
+                LAST_ACTION.with(|l| l.set(now));
+                call("seekTo", &[(time + if playing { (now - at) / 1000.0 } else { 0.0 }).into()]);
+                if !playing {
+                    call("pauseVideo", &[]);
+                }
+            }
+            return;
+        }
+    }
     if IGNORE_NEXT.with(|i| i.replace(false)) {
         return;
     }
-    let now = dom::now();
     if now - LAST_ACTION.with(|l| l.get()) < 500.0 {
         return;
     }
-    let data = js::get_f64(&ev, "data").unwrap_or(-1.0) as i32;
     let time = call("getCurrentTime", &[]).and_then(|v| v.as_f64()).unwrap_or(0.0);
     match data {
         PLAYING => rtc::broadcast(json!({ "type": "wt-play", "time": time })),
@@ -145,20 +177,31 @@ fn load_video(vid: String) {
 
 pub fn handle_message(ty: &str, msg: &Value) {
     let time = msg["time"].as_f64().filter(|t| t.is_finite());
-    if (ty == "wt-play" || ty == "wt-pause") && time.is_none() {
-        return;
+    if ty == "wt-play" || ty == "wt-pause" {
+        let Some(time) = time else { return };
+        // Gizli karttaki video uzaktan arkada çalmaya başlamasın.
+        if dom::by_id("wt-card").is_none_or(|c| dom::has_class(&c, "hidden")) {
+            return;
+        }
+        let now = dom::now();
+        if now < AUTO_UNTIL.with(|a| a.get()) || player().is_none() {
+            PENDING.with(|p| p.set(Some((time, ty == "wt-play", now))));
+            return;
+        }
     }
     match ty {
         "wt-load" => {
             // A peer-sent id never reaches the player unvalidated.
             let Some(vid) = msg["vid"].as_str().filter(|v| parse_youtube_id(v).as_deref() == Some(*v)).map(str::to_string) else { return };
+            set_auto(0.0);
+            PENDING.with(|p| p.set(None));
             dom::class_id("activities-modal", "hidden", true);
             super::close_all_cards(false, Some("wt-card"));
             let Some(card) = dom::by_id("wt-card") else { return };
             dom::remove_class(&card, "hidden");
             focus::make_card_focusable(&card);
             if JOINED.with(|j| j.get()) {
-                load_video(vid);
+                load_remote(vid);
             } else {
                 focus::show_inactive_overlay("wt-card", "YouTube", move || {
                     set_joined(true);
@@ -168,7 +211,7 @@ pub fn handle_message(ty: &str, msg: &Value) {
                             focus::toggle_focus(&c);
                         }
                     }
-                    load_video(vid.clone());
+                    load_remote(vid.clone());
                 });
             }
         }
@@ -219,13 +262,15 @@ pub fn init() {
     });
     dom::on_click("wt-close", |e| {
         e.stop_propagation();
+        // Yayın yok: lobiden çıktıktan sonra yalnız dışarıdakilere gidiyordu.
         super::close_all_cards(true, None);
-        rtc::broadcast(json!({ "type": "wt-close" }));
     });
     dom::on_click("wt-load", |e| {
         e.stop_propagation();
         match current_vid() {
             Some(vid) => {
+                set_auto(0.0);
+                PENDING.with(|p| p.set(None));
                 rtc::broadcast(json!({ "type": "wt-load", "vid": vid }));
                 load_video(vid);
             }

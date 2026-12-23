@@ -6,6 +6,7 @@
 
 use crate::i18n::t;
 use crate::moderation::is_peer_moderator;
+use crate::shell::ui::icon;
 use crate::state::{self, Channel, Friend};
 use crate::{dom, toast, volume};
 use wasm_bindgen::JsCast;
@@ -105,19 +106,29 @@ pub fn add_user(u: UserRow) {
     dom::set_attr(&li, "data-uid", &u.id);
     dom::set_attr(&li, "data-real-name", &u.name);
     let shown = if u.is_self { u.name.clone() } else { volume::display_name(&u.id, &u.name) };
-    let avatar_html = match &u.avatar {
-        Some(a) if !a.is_empty() => format!(
+    let avatar = crate::util::safe_avatar_url(u.avatar.as_deref().unwrap_or(""));
+    let avatar_html = if avatar.is_empty() {
+        dom::esc(&u.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default())
+    } else {
+        format!(
             r#"<img src="{}" style="width:100%; height:100%; object-fit:cover; border-radius:50%;" />"#,
-            dom::esc(a)
-        ),
-        _ => dom::esc(&u.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()),
+            dom::esc(&avatar)
+        )
     };
     let founder_badge = if u.is_founder {
         format!(r#"<span class="founder-badge" title="Founder" aria-label="Founder">{FOUNDER_BADGE_SVG}</span>"#)
     } else {
         String::new()
     };
-    let ctrl = if u.is_self { String::new() } else { format!(r#"<button data-ctrl="{}" title="Uzaktan kontrol iste">🖱️</button>"#, dom::esc(&u.id)) };
+    let ctrl = if u.is_self {
+        String::new()
+    } else {
+        format!(
+            r#"<button data-ctrl="{}" title="Uzaktan kontrol iste" aria-label="Uzaktan kontrol iste">{}</button>"#,
+            dom::esc(&u.id),
+            icon("mousePointer", 14)
+        )
+    };
     li.set_inner_html(&format!(
         r#"
     <div class="av">
@@ -198,6 +209,10 @@ pub async fn send_room_friend_request(target: &str) {
         toast::warn(&t("toast.userIdNotReady"));
         return;
     };
+    if crate::friends::is_blocked(&fid) {
+        toast::warn(&t("friends.blockedNoAdd"));
+        return;
+    }
     match crate::presence::deliver_friend_request(&fid).await.as_deref() {
         Some("toast.waitingForConnection") => toast::warn(&t("toast.connectionNotReady")),
         Some(k) => toast::warn(&t(k)),
@@ -317,7 +332,7 @@ pub fn show_user_context_menu(x: i32, y: i32, target: &str, name: &str) {
     // Per-person volume (0–200 %, perceptual, this device only).
     let _ = menu.append_child(&build_menu_volume_block(target, Channel::Mic, "Kullanıcı Ses Seviyesi", "Çift tık: %100 • Shift: ince ayar"));
     if state::peer(target).is_some_and(|p| p.borrow().screen_audio) {
-        let _ = menu.append_child(&build_menu_volume_block(target, Channel::Screen, "🖥 Ekran Sesi", "Müzik/oyun sesi — mikrofondan bağımsız"));
+        let _ = menu.append_child(&build_menu_volume_block(target, Channel::Screen, "Ekran Sesi", "Müzik/oyun sesi — mikrofondan bağımsız"));
     }
 
     let m = menu.clone();
@@ -335,7 +350,7 @@ pub fn show_user_context_menu(x: i32, y: i32, target: &str, name: &str) {
         let (t2, n2, nk) = (t2.clone(), n2.clone(), nk.clone());
         dom::spawn(async move {
             let msg = format!("\"{n2}\" için bir lakap belirle. Lakabı sadece sen görürsün; boş bırakıp kaydedersen lakap silinir.");
-            let Some(result) = crate::modals::prompt("✏️ Lakap Koy", &msg, nk.as_deref().unwrap_or(""), "Lakap yaz...", 32).await else {
+            let Some(result) = crate::modals::prompt("Lakap Koy", &msg, nk.as_deref().unwrap_or(""), "Lakap yaz...", 32).await else {
                 return;
             };
             volume::set_nickname(&t2, &result);
@@ -348,16 +363,12 @@ pub fn show_user_context_menu(x: i32, y: i32, target: &str, name: &str) {
 
     let m = menu.clone();
     if is_friend {
-        let (f, n3) = (fid.clone().unwrap_or_default(), name.to_string());
+        let f = fid.clone().unwrap_or_default();
         menu_item(&menu, &format!("{ICON_UNFRIEND} Arkadaşı Sil"), true, move |_| {
-            let (f, n3, m) = (f.clone(), n3.clone(), m.clone());
-            dom::spawn(async move {
-                if crate::modals::confirm("⚠️ Arkadaşı Sil", &format!("\"{n3}\" arkadaşını silmek istediğinize emin misiniz?")).await {
-                    crate::friends::remove_friend(&f).await;
-                    toast::info(&t("toast.friendRemoved"));
-                }
-                m.remove();
-            });
+            // Onayı remove_friend kendisi sorar.
+            m.remove();
+            let f = f.clone();
+            dom::spawn(async move { crate::friends::remove_friend(&f).await });
         });
     } else {
         let t3 = target.to_string();
@@ -365,6 +376,18 @@ pub fn show_user_context_menu(x: i32, y: i32, target: &str, name: &str) {
             let t3 = t3.clone();
             dom::spawn(async move { send_room_friend_request(&t3).await });
             m.remove();
+        });
+    }
+
+    if let Some(f) = fid.filter(|f| state::with(|s| s.friend_id != *f)) {
+        let (m, n) = (menu.clone(), name.to_string());
+        let label = format!("{} <span>{}</span>", icon("ban", 14), dom::esc(&t("friends.block")));
+        menu_item(&menu, &label, true, move |_| {
+            m.remove();
+            let (f, n) = (f.clone(), n.clone());
+            dom::spawn(async move {
+                crate::shell::friends::confirm_block(&f, &n).await;
+            });
         });
     }
 
@@ -383,14 +406,15 @@ pub fn show_user_context_menu(x: i32, y: i32, target: &str, name: &str) {
         let pending = offer.as_ref().is_some_and(|(p, _)| p == target);
         let m = menu.clone();
         if controlling_this {
-            menu_item(&menu, "⛔ Denetimi Geri Al", true, move |_| {
+            menu_item(&menu, &format!("{} <span>Denetimi Geri Al</span>", icon("ban", 14)), true, move |_| {
                 crate::control::stop_being_controlled(true);
                 toast::info(&t("toast.controlRevoked"));
                 m.remove();
             });
         } else {
             let t5 = target.to_string();
-            let b = menu_item(&menu, &format!("🎮 {}", if pending { "Teklif gönderildi…" } else { "Denetim Ver" }), false, move |_| {
+            let label = if pending { "Teklif gönderildi…" } else { "Denetim Ver" };
+            let b = menu_item(&menu, &format!("{} <span>{label}</span>", icon("mousePointer", 14)), false, move |_| {
                 crate::control::offer_control(&t5);
                 m.remove();
             });
@@ -406,7 +430,7 @@ pub fn show_user_context_menu(x: i32, y: i32, target: &str, name: &str) {
     }
 
     let m = menu.clone();
-    let close = menu_item(&menu, "✕ Kapat", true, move |_| m.remove());
+    let close = menu_item(&menu, &format!("{} <span>Kapat</span>", icon("x", 14)), true, move |_| m.remove());
     dom::set_attr(&close, "style", "border-top: 1px solid rgba(255,255,255,0.05); margin-top: 4px;");
 
     let _ = dom::body().append_child(&menu);
@@ -436,10 +460,11 @@ pub fn update_user_ui(uid: &str) {
     st.set_class_name("st");
     if uid == "self" {
         let (mic, deaf) = state::with(|s| (s.mic_enabled, s.deafened));
-        if !mic {
-            dom::add_class(&st, "muted");
-        } else if deaf {
+        // Sağırken mikrofon da kapalıdır; önce sağırlığa bakılmazsa hiç görünmez.
+        if deaf {
             dom::add_class(&st, "deaf");
+        } else if !mic {
+            dom::add_class(&st, "muted");
         } else if crate::audio::is_speaking_locally() {
             dom::add_class(&st, "speaking");
         }

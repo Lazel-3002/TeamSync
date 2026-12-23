@@ -373,7 +373,7 @@ fn media_preview(item: &Item, bucket: fn(&mut S) -> &mut Vec<String>, class: &st
             Some(h) => {
                 let v2 = v.clone();
                 dom::on_el(h, "mouseenter", move |_| {
-                    let _ = v2.play();
+                    dom::play(&v2);
                 });
                 let v3 = v.clone();
                 dom::on_el(h, "mouseleave", move |_| {

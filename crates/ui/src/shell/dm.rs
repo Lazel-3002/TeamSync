@@ -1,10 +1,11 @@
-//! Shell DM side: chat list (pins, filters, sections, unread, hidden chats),
-//! DM header/profile panel, Discord-style grouped message rendering
+//! Shell DM side: chat list (pins, filters, sections, other friends, unread,
+//! hidden chats, quick call), DM header/encryption badge/profile panel, Discord-style grouped message rendering
 //! (port of js/shell-dm.js).
 
 use crate::i18n::{format_time, t, tv};
 use crate::shell::ui::{self, esc, Anchor, Avatar};
-use crate::{dom, state, storage};
+use crate::space::dm_e2ee;
+use crate::{dom, modals, state, storage, toast};
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use wasm_bindgen::JsCast;
@@ -26,16 +27,21 @@ struct S {
     unread: Map<String, Value>,
     hidden_at: Map<String, Value>,
     pins: Vec<String>,
+    /// Yalnızca bellekte tutulur ve çipler görünürken uygulanır: gizliyken
+    /// kayıtlı eski bir filtre listeyi sessizce boşaltıyordu.
     filter: Option<String>,
     collapsed: Map<String, Value>,
 }
 
 thread_local! {
-    static ST: RefCell<S> = RefCell::new(S {
-        filter: storage::get(FILTER_KEY),
-        collapsed: match storage::get_value(COLLAPSE_KEY) { Value::Object(m) => m, _ => Map::new() },
-        ..Default::default()
+    static ST: RefCell<S> = RefCell::new({
+        storage::remove(FILTER_KEY);
+        S { collapsed: obj(storage::get_value(COLLAPSE_KEY)), ..Default::default() }
     });
+}
+
+fn chips_shown() -> bool {
+    dom::by_id("chat-filters").is_some_and(|e| dom::is_visible(&e))
 }
 
 fn obj(v: Value) -> Map<String, Value> {
@@ -80,7 +86,12 @@ fn persist() {
 
 pub fn total_unread() -> usize {
     ensure_loaded();
-    let own: f64 = ST.with(|s| s.borrow().unread.values().map(|v| v.as_f64().unwrap_or(0.0)).sum());
+    // Listede görünmeyen birinin sayacı temizlenemiyor: rozet takılı kalıyordu.
+    let ids = list_ids();
+    let own: f64 = ST.with(|s| {
+        let s = s.borrow();
+        ids.iter().filter_map(|fid| s.unread.get(fid).and_then(Value::as_f64)).sum()
+    });
     own as usize + crate::space::groups::total_unread()
 }
 
@@ -265,16 +276,67 @@ pub fn toggle_pin(key: &str) {
 }
 
 fn set_filter(next: &str) {
-    let f = ST.with(|s| {
+    ST.with(|s| {
         let mut s = s.borrow_mut();
         s.filter = if s.filter.as_deref() == Some(next) { None } else { Some(next.to_string()) };
-        s.filter.clone()
     });
-    match f {
-        Some(f) => storage::set(FILTER_KEY, &f),
-        None => storage::remove(FILTER_KEY),
-    }
     render_list();
+}
+
+/// "Sohbet"e basıldığında liste görünmez kalmasın: daraltılmış bölümleri aç.
+pub fn expand_sections() {
+    let any = ST.with(|s| {
+        let mut s = s.borrow_mut();
+        let any = s.collapsed.values().any(|v| v == true);
+        s.collapsed.clear();
+        any
+    });
+    if any {
+        storage::remove(COLLAPSE_KEY);
+        render_list();
+    }
+}
+
+/// Satırdaki / arkadaş listesindeki hızlı arama düğmesi ("g:<gid>" | "f:<fid>").
+pub fn call_target(key: &str) {
+    if crate::shell::core::in_call() {
+        toast::warn(&t("chat.callBusy"));
+        return;
+    }
+    if let Some(gid) = key.strip_prefix("g:") {
+        let gid = gid.to_string();
+        dom::spawn(async move {
+            crate::space::groups::start_or_join_call(&gid, true).await;
+        });
+    } else if let Some(fid) = key.strip_prefix("f:").filter(|f| !f.is_empty() && *f != state::friend_id()) {
+        crate::teams::direct_call::call(fid);
+    }
+}
+
+pub fn call_friend(fid: &str) {
+    call_target(&format!("f:{fid}"));
+}
+
+/// Arama başlayıp bitince düğmelerin "devre dışı" durumu yerinde güncellenir.
+fn sync_call_buttons() {
+    let busy = crate::shell::core::in_call();
+    let label = t(if busy { "chat.callBusy" } else { "chat.call" });
+    for b in dom::qsa(".dm-row-call, .friend-action-call") {
+        dom::set_attr(&b, "title", &label);
+        if busy {
+            dom::set_attr(&b, "aria-disabled", "true");
+        } else {
+            dom::remove_attr(&b, "aria-disabled");
+        }
+    }
+}
+
+fn locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let loc = locale();
+    let locs = if loc.is_empty() { wasm_bindgen::JsValue::UNDEFINED } else { loc.into() };
+    let opts = crate::jsobj! { "sensitivity" => "base" };
+    let n = crate::js::call(&a.into(), "localeCompare", &[b.into(), locs, opts.into()]).ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
+    n.total_cmp(&0.0)
 }
 
 struct Item {
@@ -286,12 +348,14 @@ struct Item {
     st: String,
     last: Option<Value>,
     group: Option<crate::space::groups::ListEntry>,
+    /// Listede sohbeti görünmeyen arkadaş ("Diğer arkadaşlar").
+    other: bool,
 }
 
 pub fn render_list() {
     let Some(host) = dom::by_id("dm-list") else { return };
     ensure_loaded();
-    let filter = ST.with(|s| s.borrow().filter.clone());
+    let mut filter = ST.with(|s| s.borrow().filter.clone());
     for b in dom::qsa("#chat-filters [data-cf]") {
         let on = dom::data(&b, "cf") == filter;
         dom::toggle_class(&b, "active", on);
@@ -313,15 +377,32 @@ pub fn render_list() {
                 fid: Some(fid),
                 gid: None,
                 group: None,
+                other: false,
             }
         })
         .collect();
     for g in crate::space::groups::list() {
-        items.push(Item { fid: None, gid: Some(g.gid.clone()), ts: g.last_ts, unread: g.unread, online: g.call.is_some(), st: String::new(), last: None, group: Some(g) });
+        items.push(Item { fid: None, gid: Some(g.gid.clone()), ts: g.last_ts, unread: g.unread, online: g.call.is_some(), st: String::new(), last: None, group: Some(g), other: false });
     }
-    if items.is_empty() {
+    // Görünür sohbeti olmayan her arkadaş: herkes her zaman seçilebilir.
+    let me = state::friend_id();
+    let mut others: Vec<(String, Item)> = state::with(|s| s.friends.iter().map(|(k, f)| (k.clone(), f.name.clone())).collect::<Vec<_>>())
+        .into_iter()
+        .filter(|(fid, _)| *fid != me && !items.iter().any(|it| it.fid.as_deref() == Some(fid.as_str())))
+        .map(|(fid, name)| {
+            let st = crate::shell::status::status_of(&fid);
+            let last = state::with(|s| s.dms.get(&fid).and_then(|l| l.as_array()).and_then(|l| l.last().cloned()));
+            let name = if name.is_empty() { fid.clone() } else { name };
+            (name, Item { ts: 0.0, unread: 0, online: st != "offline" && st != "invisible", st, last, fid: Some(fid), gid: None, group: None, other: true })
+        })
+        .collect();
+    others.sort_by(|(an, a), (bn, b)| b.online.cmp(&a.online).then_with(|| locale_cmp(an, bn)));
+    if items.is_empty() && others.is_empty() {
         host.set_inner_html(&format!(r#"<li class="dm-list-empty">{}</li>"#, esc(&t("chat.startHint"))));
         return;
+    }
+    if !chips_shown() {
+        filter = None;
     }
     let pass = |it: &Item| match filter.as_deref() {
         None => true,
@@ -332,7 +413,8 @@ pub fn render_list() {
     };
     let mut shown: Vec<Item> = items.into_iter().filter(|it| pass(it) || (it.fid.is_some() && it.fid == active) || (it.gid.is_some() && it.gid == active_group)).collect();
     shown.sort_by(|a, b| b.ts.total_cmp(&a.ts));
-    if shown.is_empty() {
+    let others: Vec<Item> = others.into_iter().map(|(_, it)| it).filter(|it| pass(it) || it.fid == active).collect();
+    if shown.is_empty() && others.is_empty() {
         host.set_inner_html(&format!(r#"<li class="dm-list-empty">{}</li>"#, esc(&t("chat.noFilterMatch"))));
         return;
     }
@@ -341,19 +423,31 @@ pub fn render_list() {
     let (mut pinned, rest): (Vec<Item>, Vec<Item>) = shown.into_iter().partition(|it| pins.contains(&key(it)));
     pinned.sort_by_key(|it| pins.iter().position(|p| *p == key(it)).unwrap_or(usize::MAX));
     let collapsed = ST.with(|s| s.borrow().collapsed.clone());
-    let more = |it: &Item| format!(r#"<button type="button" class="dm-row-more" data-row-menu="{}" title="{}">{MORE_SVG}</button>"#, esc(&key(it)), esc(&t("dmh.more")));
+    let busy = crate::shell::core::in_call();
+    let acts = |it: &Item| {
+        let k = esc(&key(it));
+        let more = esc(&t("dmh.more"));
+        format!(
+            r#"<span class="dm-row-acts"><button type="button" class="dm-row-call" data-row-call="{k}" title="{}" aria-label="{}"{}>{}</button><button type="button" class="dm-row-more" data-row-menu="{k}" title="{more}" aria-label="{more}" aria-haspopup="menu">{MORE_SVG}</button></span>"#,
+            esc(&t(if busy { "chat.callBusy" } else { "chat.call" })),
+            esc(&t("chat.call")),
+            if busy { r#" aria-disabled="true""# } else { "" },
+            ui::icon("phone", 15)
+        )
+    };
     let dm_row = |it: &Item| {
         let fid = it.fid.as_deref().unwrap_or("");
         let f = state::with(|s| s.friends.get(fid).cloned()).unwrap_or_default();
         let nick = crate::volume::nickname(fid);
         let sub = match &it.last {
             Some(m) => Some(("", esc(&preview_of(m)))),
+            None if it.other => Some(("is-empty", esc(&t("chat.noMessagesYet")))),
             None => sub_line(fid),
         };
         let n = it.unread;
         format!(
             r#"
-        <li class="dm-row chat-row {} {} {}" data-fid="{}">
+        <li class="dm-row chat-row {} {} {} {}" data-fid="{}">
           {}
           <span class="dm-row-copy">
             <span class="dm-row-top"><span class="dm-row-name">{}</span><time class="dm-row-time">{}</time></span>
@@ -362,6 +456,7 @@ pub fn render_list() {
           {}
           {}
         </li>"#,
+            if it.other { "is-other" } else { "" },
             if active.as_deref() == Some(fid) { "active" } else { "" },
             if n > 0 { "has-unread" } else { "" },
             if it.st == "offline" { "is-offline" } else { "" },
@@ -372,14 +467,14 @@ pub fn render_list() {
             sub.as_ref().map(|s| s.0).unwrap_or(""),
             sub.map(|s| s.1).unwrap_or_default(),
             if n > 0 { format!(r#"<span class="ts-count-badge">{}</span>"#, if n > 99 { "99+".into() } else { n.to_string() }) } else { String::new() },
-            more(it)
+            acts(it)
         )
     };
     let group_row = |it: &Item| {
         let Some(g) = &it.group else { return String::new() };
         let stack = crate::space::group_view::stack_html(&g.gid, &g.members, 36);
         let sub = match &g.call {
-            Some(started) => format!(r#"<span class="dm-row-sub grp-row-call">🔊 {} · {}</span>"#, esc(&t("groups.inCall")), ui::since_html(*started, "")),
+            Some(started) => format!(r#"<span class="dm-row-sub grp-row-call">{} {} · {}</span>"#, ui::icon("volume", 13), esc(&t("groups.inCall")), ui::since_html(*started, "")),
             None => format!(r#"<span class="dm-row-sub">{}</span>"#, esc(&tv("groups.memberCount", &[("n", &g.members.len())]))),
         };
         format!(
@@ -399,27 +494,34 @@ pub fn render_list() {
             esc(&g.title),
             esc(&short_time(it.ts)),
             if g.unread > 0 { format!(r#"<span class="ts-count-badge">{}</span>"#, if g.unread > 99 { "99+".into() } else { g.unread.to_string() }) } else { String::new() },
-            more(it)
+            acts(it)
         )
     };
     let section = |k: &str, label: String, list: &[Item]| {
         if list.is_empty() {
             return String::new();
         }
+        let n = list.len();
         let closed = collapsed.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
         let rows: String = if closed { String::new() } else { list.iter().map(|it| if it.gid.is_some() { group_row(it) } else { dm_row(it) }).collect() };
         format!(
             r#"
         <li class="dm-sec {}" data-sec="{k}">
-          <button type="button" class="dm-sec-btn" data-sec-toggle="{k}" aria-expanded="{}">{CHEVRON_SVG}<span>{}</span></button>
+          <button type="button" class="dm-sec-btn" data-sec-toggle="{k}" aria-expanded="{}" title="{}">{CHEVRON_SVG}<span class="dm-sec-label">{}</span><span class="dm-sec-count">{n}</span></button>
         </li>
         {rows}"#,
             if closed { "is-collapsed" } else { "" },
             if closed { "false" } else { "true" },
+            esc(&format!("{label} ({n}) · {}", t(if closed { "chat.sectionShow" } else { "chat.sectionHide" }))),
             esc(&label)
         )
     };
-    host.set_inner_html(&format!("{}{}", section("pinned", t("chat.pinned"), &pinned), section("recent", t("chat.recent"), &rest)));
+    host.set_inner_html(&format!(
+        "{}{}{}",
+        section("pinned", t("chat.pinned"), &pinned),
+        section("recent", t("chat.recent"), &rest),
+        section("others", t("chat.otherFriends"), &others)
+    ));
 }
 
 pub fn mark_active(fid: Option<&str>, gid: Option<&str>) {
@@ -431,18 +533,22 @@ pub fn mark_active(fid: Option<&str>, gid: Option<&str>) {
 
 fn open_row_menu(key: &str, anchor: web_sys::Element) {
     let is_group = key.starts_with("g:");
-    let id = key[2..].to_string();
-    let row = |icon: &str, action: &str, label: String, cls: &str| {
-        format!(r#"<button type="button" class="ts-menu-row {cls}" data-rm="{action}">{icon}<span class="ts-menu-text"><span>{}</span></span></button>"#, esc(&label))
+    let id = key.get(2..).unwrap_or("").to_string();
+    let is_other = dom::closest_el(&anchor, ".is-other").is_some();
+    let row = |icon: &str, action: &str, label: String, cls: &str, attrs: &str| {
+        format!(r#"<button type="button" class="ts-menu-row {cls}" data-rm="{action}" {attrs}>{icon}<span class="ts-menu-text"><span>{}</span></span></button>"#, esc(&label))
     };
     let extra = if is_group {
         String::new()
     } else {
-        format!(r#"{}<div class="ts-menu-sep"></div>{}"#, row(USER_SVG, "profile", t("dm.toggleProfile"), ""), row(X_SVG, "close", t("dmh.closeChat"), "is-danger"))
+        let close = if is_other { String::new() } else { format!(r#"<div class="ts-menu-sep"></div>{}"#, row(X_SVG, "close", t("dmh.closeChat"), "is-danger", "")) };
+        row(USER_SVG, "profile", t("dm.toggleProfile"), "", "") + &close
     };
+    let busy = if crate::shell::core::in_call() { format!(r#"aria-disabled="true" title="{}""#, esc(&t("chat.callBusy"))) } else { String::new() };
     let html = format!(
-        r#"<div class="ts-menu ts-row-menu">{}{extra}</div>"#,
-        row(PIN_SVG, "pin", t(if is_pinned(key) { "chat.unpin" } else { "chat.pin" }), "")
+        r#"<div class="ts-menu ts-row-menu">{}{}{extra}</div>"#,
+        row(&ui::icon("phone", 18), "call", t("chat.callMenu"), "", &busy),
+        row(PIN_SVG, "pin", t(if is_pinned(key) { "chat.unpin" } else { "chat.pin" }), "", "")
     );
     let pop = ui::popover(&html, Anchor::El(anchor.clone()), "", "right", None);
     let key = key.to_string();
@@ -450,6 +556,7 @@ fn open_row_menu(key: &str, anchor: web_sys::Element) {
         let Some(b) = dom::closest(&e, "[data-rm]") else { return };
         ui::close_popover();
         match dom::data(&b, "rm").as_deref() {
+            Some("call") => call_target(&key),
             Some("pin") => toggle_pin(&key),
             Some("profile") => crate::shell::profile::show_friend(&id, Anchor::El(anchor.clone())),
             Some("close") => hide_chat(&id),
@@ -494,6 +601,82 @@ pub fn presence_text(fid: &str) -> (String, String) {
     }
 }
 
+fn shown_name(fid: &str) -> String {
+    let own = state::with(|s| s.friends.get(fid).map(|f| f.name.clone())).filter(|n| !n.is_empty());
+    crate::volume::nickname(fid).filter(|n| !n.is_empty()).or(own).unwrap_or_else(|| fid.to_string())
+}
+
+/// Uçtan uca şifreleme rozeti: kilit = şifreli, açık kilit = şifresiz (eski
+/// sürüm), uyarı = güvenlik anahtarı değişti.
+fn e2e_badge(fid: &str, name: &str) -> String {
+    let (cls, data, icon, tip, text) = match dm_e2ee::status(fid).mode.as_str() {
+        "changed" => ("is-changed", "changed", "alert", tv("e2e.keyChanged", &[("name", &name)]), t("e2e.badgeChanged")),
+        "e2ee" => ("is-on", "on", "lock", t("e2e.onTip"), t("e2e.on")),
+        _ => ("is-off", "off", "unlock", tv("e2e.offTip", &[("name", &name)]), tv("e2e.off", &[("name", &name)])),
+    };
+    format!(r#"<span class="dmh-e2e {cls}" data-e2e="{data}" title="{}">{}<span>{}</span></span>"#, esc(&tip), ui::icon(icon, 12), esc(&text))
+}
+
+/// "{name} adlı kişinin güvenlik anahtarı değişti" şeridi + Kabul et.
+fn render_key_warning(fid: &str) {
+    let Some(host) = dom::by_id("dm-main-host") else { return };
+    let bar = dom::by_id("dm-keywarn");
+    if dm_e2ee::status(fid).mode != "changed" {
+        if let Some(b) = bar {
+            b.remove();
+        }
+        return;
+    }
+    let bar = bar.unwrap_or_else(|| {
+        let b = dom::create_with("div", "dm-keywarn", "");
+        b.set_id("dm-keywarn");
+        dom::set_attr(&b, "role", "alert");
+        let _ = host.insert_before(&b, host.first_child().as_ref());
+        dom::on_el(&b, "click", |e| {
+            let Some(btn) = dom::closest(&e, "[data-keywarn]") else { return };
+            if dom::data(&btn, "keywarn").as_deref() == Some("code") {
+                if !panel_open() {
+                    dom::click_id("dmh-profile-toggle");
+                }
+                return;
+            }
+            let Some(fid) = dom::by_id("dm-keywarn").and_then(|b| dom::data(&b, "fid")) else { return };
+            dom::spawn(async move {
+                let text = tv("e2e.acceptConfirm", &[("name", &shown_name(&fid))]);
+                if modals::confirm_with(&t("e2e.acceptTitle"), &text, false, &t("e2e.accept")).await && dm_e2ee::accept(&fid) {
+                    render_header(&fid);
+                }
+            });
+        });
+        b
+    });
+    let name = shown_name(fid);
+    dom::set_attr(&bar, "data-fid", fid);
+    bar.set_inner_html(&format!(
+        r#"{}
+      <div class="dm-keywarn-copy"><strong>{}</strong><p>{}</p></div>
+      <div class="dm-keywarn-acts">
+        <button type="button" class="settings-test-button" data-keywarn="code">{}<span>{}</span></button>
+        <button type="button" class="btn-pri" data-keywarn="accept">{}<span>{}</span></button>
+      </div>"#,
+        ui::icon("alert", 18),
+        esc(&tv("e2e.keyChanged", &[("name", &name)])),
+        esc(&tv("e2e.keyChangedDesc", &[("name", &name)])),
+        ui::icon("shield", 14),
+        esc(&t("e2e.showCode")),
+        ui::icon("check", 14),
+        esc(&t("e2e.accept"))
+    ));
+}
+
+/// Profil yalnızca sohbet ya da panel açılırken istenir: her yanıt başlığı
+/// yeniden çizdiği için render_header içinden istemek sonsuz döngü oluyordu.
+fn request_profile(fid: &str) {
+    if panel_open() {
+        crate::shell::profile::request(fid, 0, false);
+    }
+}
+
 pub fn render_header(fid: &str) {
     let f = state::with(|s| s.friends.get(fid).cloned()).unwrap_or_default();
     let st = crate::shell::status::status_of(fid);
@@ -508,21 +691,23 @@ pub fn render_header(fid: &str) {
         } else {
             String::new()
         };
-        let nick = crate::volume::nickname(fid);
+        let name = shown_name(fid);
         who.set_inner_html(&format!(
             r#"
         {}
         <span class="dmh-copy">
-          <span class="dmh-name">{}</span>
+          <span class="dmh-name">{}{}</span>
           <span class="dmh-sub dmh-presence s-{}">{}{}</span>
         </span>"#,
             ui::avatar_html(&Avatar { src: f.avatar.as_deref(), name: &f.name, seed: Some(fid), size: 32, status: Some(&st), ..Default::default() }),
-            esc(nick.as_deref().filter(|n| !n.is_empty()).unwrap_or(if f.name.is_empty() { fid } else { &f.name })),
+            esc(&name),
+            e2e_badge(fid, &name),
             esc(&pst),
             esc(&ptext),
             if extra.is_empty() { String::new() } else { format!(" · {}", esc(&extra)) }
         ));
     }
+    render_key_warning(fid);
     if let Some(i) = dom::input("dm-input") {
         i.set_placeholder(&t("composer.placeholder"));
     }
@@ -530,7 +715,6 @@ pub fn render_header(fid: &str) {
     dom::class_id("view-dm", "panel-open", open);
     dom::class_id("dmh-profile-toggle", "active", open);
     if let (Some(panel), true) = (dom::by_id("dm-profile-panel"), open) {
-        crate::shell::profile::request(fid, 0, false);
         let m = crate::shell::profile::friend_model(fid);
         panel.set_inner_html(&crate::shell::profile::card_html(&m, &crate::shell::profile::CardOpts { cls: "pc-panel", ..Default::default() }));
     }
@@ -549,6 +733,7 @@ pub fn show(fid: &str) {
         });
         crate::dm::render_dms();
     }
+    request_profile(fid);
     render_header(fid);
     clear_unread(fid);
     render_list();
@@ -626,10 +811,24 @@ pub fn grouped_html(fid: &str, rendered: &[(Value, String)]) -> String {
             Some("file") => "is-file",
             _ => "",
         };
+        let flag = |k: &str| m[k].as_bool().unwrap_or(false);
+        // Uçtan uca şifresiz gitmiş/gelmiş mesaj işareti.
+        let plain = if flag("plain") {
+            format!(
+                r#"<span class="dmx-plain" title="{}">{}<span>{}</span></span>"#,
+                esc(&tv("e2e.plainTip", &[("name", &name)])),
+                ui::icon("unlock", 11),
+                esc(&t(if me { "e2e.plainSent" } else { "e2e.plainReceived" }))
+            )
+        } else {
+            String::new()
+        };
+        let failed = if flag("failed") { format!(r#"<span class="dmx-plain">{}<span>{}</span></span>"#, ui::icon("alert", 11), esc(&t("dm.notDelivered"))) } else { String::new() };
         out.push_str(&format!(
-            r#"<div class="dmx-msg dm-msg {} {media} {}" {}>{}{tools}<div class="dmx-content">{html}</div></div>"#,
+            r#"<div class="dmx-msg dm-msg {} {media} {} {}" {}>{}{tools}<div class="dmx-content">{html}</div>{plain}{failed}</div>"#,
             if me { "sent" } else { "recv" },
-            if m["pending"].as_bool().unwrap_or(false) { "is-pending" } else { "" },
+            if flag("pending") { "is-pending" } else { "" },
+            if flag("plain") { "is-plain" } else { "" },
             id.map(|i| format!(r#"data-mid="{}""#, esc(i))).unwrap_or_default(),
             if cont && ts > 0.0 { format!(r#"<time class="dmx-hover-time">{}</time>"#, esc(&format_time(ts, None))) } else { String::new() }
         ));
@@ -659,6 +858,11 @@ pub fn bind() {
                 });
                 storage::set_json(COLLAPSE_KEY, &all);
                 render_list();
+                return;
+            }
+            if let Some(c) = dom::closest(&e, "[data-row-call]") {
+                e.stop_propagation();
+                call_target(&dom::data(&c, "rowCall").unwrap_or_default());
                 return;
             }
             if let Some(m) = dom::closest(&e, "[data-row-menu]") {
@@ -698,6 +902,7 @@ pub fn bind() {
     dom::on_click("dmh-profile-toggle", |_| {
         storage::set(PANEL_KEY, if panel_open() { "0" } else { "1" });
         if let Some(fid) = state::with(|s| s.active_dm.clone()) {
+            request_profile(&fid);
             render_header(&fid);
         }
     });
@@ -733,6 +938,15 @@ pub fn bind() {
     };
     dom::on_el(dom::document().as_ref(), "ts:presence", refresh);
     dom::on_el(dom::document().as_ref(), "ts:profile", refresh);
+    // Anahtar sabitleme/değişikliği ve kendi hesap kimliğim: kilit rozeti, uyarı.
+    dom::on_el(dom::document().as_ref(), "ts:peerkeys", refresh);
+    dom::on_el(dom::document().as_ref(), "ts:identity", move |_| {
+        render_list();
+        if let Some(a) = state::with(|s| s.active_dm.clone()).filter(|_| crate::shell::core::current_view() == "dm") {
+            render_header(&a);
+        }
+    });
+    dom::on_el(dom::document().as_ref(), "ts:call", |_| sync_call_buttons());
     dom::on_el(dom::window().as_ref(), "focus", |_| {
         if let Some(fid) = state::with(|s| s.active_dm.clone()) {
             if is_viewing(&fid) {

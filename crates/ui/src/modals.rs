@@ -51,8 +51,40 @@ fn bind_once<T: 'static>(btn_id: &str, slot: &'static std::thread::LocalKey<RefC
     });
 }
 
-/// `await showConfirm(title, message)`.
+/// Başlıktaki eski emoji önekleri ("⚠️ Hesabı Sil") atılır; simge ayrı öğede.
+pub fn plain_title(s: &str) -> &str {
+    s.trim_start_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(c as u32, 0x200D | 0xFE0F | 0x203C | 0x2049 | 0x2122 | 0x2139 | 0x2194..=0x21AA | 0x231A..=0x23FF | 0x24C2 | 0x25AA..=0x27BF | 0x2934..=0x2935 | 0x2B05..=0x2B55 | 0x3030 | 0x303D | 0x3297 | 0x3299 | 0x1F000..=0x1FAFF)
+    })
+}
+
+/// Escape yalnızca bu pencereyi kapatır, arkadakini değil (window yakalama).
+fn bind_escape() {
+    thread_local!(static BOUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    if BOUND.with(|b| b.replace(true)) {
+        return;
+    }
+    dom::on_capture::<web_sys::Event, _>(dom::window().as_ref(), "keydown", |e| {
+        if dom::key_of(&e) != "Escape" || OPEN_CONFIRM.with(|s| s.borrow().is_none()) {
+            return;
+        }
+        // Uzak denetimden çıkış yolu (Escape) hiçbir zaman engellenmez.
+        if crate::state::with(|s| s.active_control.is_none()) {
+            e.prevent_default();
+            e.stop_immediate_propagation();
+        }
+        dom::click_id("generic-confirm-no");
+    });
+}
+
+/// `await showConfirm(title, message)`: yıkıcı işlem, "Evet" düğmesi.
 pub async fn confirm(title: &str, message: &str) -> bool {
+    confirm_with(title, message, true, "").await
+}
+
+/// `danger`: kırmızı düğme; `yes`: onay düğmesinin metni (boş = "Evet").
+pub async fn confirm_with(title: &str, message: &str, danger: bool, yes: &str) -> bool {
     // Cancel a confirm that is still open.
     if let Some(prev) = OPEN_CONFIRM.with(|s| s.borrow_mut().take()) {
         if let Some(f) = prev.borrow_mut().take() {
@@ -60,9 +92,19 @@ pub async fn confirm(title: &str, message: &str) -> bool {
         }
     }
     let modal = ensure_confirm_modal();
-    if let Some(t) = dom::by_id("generic-confirm-title") {
-        t.set_inner_text(title);
+    if let Some(el) = dom::by_id("generic-confirm-title") {
+        let title = plain_title(title);
+        el.set_inner_text(&if title.is_empty() { crate::i18n::t("confirm.title") } else { title.to_string() });
     }
+    if let Some(b) = dom::by_id("generic-confirm-yes") {
+        dom::toggle_class(&b, "btn-danger", danger);
+        dom::set_text(&b, &if yes.is_empty() { crate::i18n::t("confirm.yes") } else { yes.to_string() });
+    }
+    dom::set_text_id("generic-confirm-no", &crate::i18n::t("common.cancel"));
+    if let Some(card) = dom::qs_in(&modal, ".ts-confirm-card") {
+        dom::toggle_class(&card, "is-danger", danger);
+    }
+    bind_escape();
     if let Some(m) = dom::by_id("generic-confirm-message") {
         m.set_inner_text(message);
     }

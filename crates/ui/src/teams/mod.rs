@@ -1,9 +1,9 @@
 //! Teams-style surfaces on top of the shell: direct/meeting calls, call log,
-//! the Calls page, the calendar, last-seen times and the call-screen toolbar
+//! the Calls page, last-seen times and the call-screen toolbar
 //! (port of js/teams/*).
 
 pub mod call_log;
-pub mod calendar;
+
 pub mod calls_view;
 pub mod direct_call;
 pub mod last_seen;
@@ -57,6 +57,6 @@ pub fn init() {
     call_log::init();
     direct_call::init();
     calls_view::bind();
-    calendar::bind();
+
     shell_teams::init();
 }

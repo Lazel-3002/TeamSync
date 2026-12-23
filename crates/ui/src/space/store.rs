@@ -116,13 +116,14 @@ fn dom_walk_delete(r: IdbRequest) {
 }
 
 pub async fn all_spaces() -> Vec<Value> {
-    let r: Result<Vec<Value>, JsValue> = async {
-        let (_, s) = store("spaces", false).await?;
-        let all = js_sys::Array::from(&idb::req(&s.get_all()?).await?);
-        Ok(all.iter().filter_map(from_js).collect())
-    }
-    .await;
-    r.unwrap_or_default()
+    read_spaces().await.unwrap_or_default()
+}
+
+/// Okuma hatası ile "hiç kayıt yok" ayrılır (yedek, olmayanları sunucudan siler).
+pub async fn read_spaces() -> Result<Vec<Value>, JsValue> {
+    let (_, s) = store("spaces", false).await?;
+    let all = js_sys::Array::from(&idb::req(&s.get_all()?).await?);
+    Ok(all.iter().filter_map(from_js).collect())
 }
 
 fn unique(records: Vec<Value>) -> Vec<Value> {
@@ -227,13 +228,13 @@ pub async fn count_of(gid: &str) -> u32 {
     r.unwrap_or(0)
 }
 
-/// Keeps the newest MAX_EVENTS_PER_SPACE events of a space.
-pub async fn prune(gid: &str) -> u32 {
+/// Keeps the newest `cap` events of a space.
+pub async fn prune(gid: &str, cap: u32) -> u32 {
     let n = count_of(gid).await;
-    if n <= MAX_EVENTS_PER_SPACE {
+    if n <= cap {
         return 0;
     }
-    let drop_n = n - MAX_EVENTS_PER_SPACE;
+    let drop_n = n - cap;
     let r: Result<u32, JsValue> = async {
         let (t, s) = store("events", true).await?;
         let cur = s.index("by_space_ts")?.open_cursor_with_range(&JsValue::from(space_range(gid)?))?;

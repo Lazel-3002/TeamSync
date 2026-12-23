@@ -131,6 +131,26 @@ pub async fn get_device_info() -> Option<Value> {
 pub async fn get_account_code(slot: u32) -> Option<String> {
     invoke("get_account_code", json!({ "slot": slot })).await.ok().flatten()
 }
+/// Key of the account's "my own devices" channel (64 hex characters).
+pub async fn get_account_channel_key(slot: u32) -> Option<String> {
+    invoke("get_account_channel_key", json!({ "slot": slot })).await.ok().flatten()
+}
+/// Renewal of the login code: `begin` -> `{password}`, then `commit` or
+/// `abort` -> `{ok}`. `None` = failed, or an account of another device.
+pub async fn code_rotation(slot: u32, step: &str) -> Option<Value> {
+    invoke("code_rotation", json!({ "slot": slot, "step": step })).await.ok().flatten()
+}
+/// Key of the message backup (64 hex characters). `op`: `get`, `create`
+/// (keeps an existing key), `set` (keeps it unless `replace`).
+pub async fn backup_key(slot: u32, op: &str, value: Option<&str>, replace: bool) -> Option<String> {
+    invoke("backup_key", json!({ "slot": slot, "op": op, "value": value, "replace": replace })).await.ok().flatten()
+}
+/// The account's end-to-end identity. `op`: `get` -> record or `Null`, `set`
+/// -> the record that is stored now (an existing one wins) or `Null`,
+/// `delete` -> `true`.
+pub async fn account_identity(fid: &str, op: &str, value: Option<&Value>) -> Value {
+    invoke("account_identity", json!({ "fid": fid, "op": op, "value": value })).await.unwrap_or(Value::Null)
+}
 pub async fn import_account_code(code: &str) -> Value {
     invoke("import_account_code", json!({ "code": code }))
         .await
@@ -140,11 +160,16 @@ pub async fn forget_imported_account(slot: u32) -> bool {
     invoke("forget_imported_account", json!({ "slot": slot })).await.unwrap_or(false)
 }
 
+
 pub async fn get_local_ips() -> Value {
     invoke("get_local_ips", json!({})).await.unwrap_or(Value::Array(vec![]))
 }
 pub async fn detect_warp() -> Option<String> {
     invoke("detect_warp", json!({})).await.ok().flatten()
+}
+/// An uncached lookup with the chosen DNS provider: `{provider, ok, ms, error}`.
+pub async fn net_dns_check() -> Option<Value> {
+    invoke("net_dns_check", json!({})).await.ok().flatten()
 }
 pub fn start_discovery(peer_id: &str, name: &str, room: &str) {
     send("start_discovery", json!({ "peerId": peer_id, "name": name, "room": room }));
@@ -159,8 +184,10 @@ pub fn direct_connect(ip: &str) {
     send("direct_connect", json!({ "ip": ip }));
 }
 
-pub fn register_ptt(key: &str) {
-    send("register_ptt", json!({ "key": key }));
+/// `binding`: `{code, ctrl, alt, shift}` (the key's position); without it only
+/// the accelerator is used.
+pub fn register_ptt(accel: &str, binding: Option<&Value>) {
+    send("register_ptt", json!({ "key": accel, "binding": binding }));
 }
 pub fn unregister_ptt() {
     send("unregister_ptt", json!({}));
@@ -171,6 +198,22 @@ pub fn notify(title: &str, body: &str) {
 
 pub fn set_remote_control(active: bool) {
     send("set_remote_control", json!({ "active": active }));
+}
+/// False for a window or a browser tab: remote control must not be offered.
+pub fn share_is_whole_screen(track: &web_sys::MediaStreamTrack) -> bool {
+    share_info(track).0 == "monitor"
+}
+fn share_info(track: &web_sys::MediaStreamTrack) -> (String, f64, f64) {
+    let s: JsValue = track.get_settings().into();
+    let num = |k: &str| js::get(&s, k).as_f64().unwrap_or(0.0);
+    (js::get_str(&s, "displaySurface").unwrap_or_default(), num("width"), num("height"))
+}
+/// Tells the native side what is shared: after `getDisplayMedia` and, with
+/// `None`, when the share ends. True = a whole screen.
+pub async fn set_shared_track(track: Option<&web_sys::MediaStreamTrack>) -> bool {
+    let (surface, w, h) = track.map(share_info).unwrap_or_default();
+    let label = track.map(|t| t.label()).unwrap_or_default();
+    invoke("set_share_target", json!({ "surface": surface, "label": label, "width": w, "height": h })).await.unwrap_or(false)
 }
 pub fn update_control_pointer(data: &Value) {
     send("update_control_pointer", json!({ "data": data }));
@@ -248,8 +291,17 @@ pub async fn activity_add_custom(game: &Value) -> Value {
 pub async fn activity_remove_custom(id: &str) -> Value {
     invoke("activity_remove_custom", json!({ "id": id })).await.unwrap_or(Value::Null)
 }
-pub async fn activity_set_hidden(id: &str, hidden: bool) -> Value {
-    invoke("activity_set_hidden", json!({ "id": id, "hidden": hidden })).await.unwrap_or(Value::Null)
+/// `name` is stored for games the native side does not know (any more).
+pub async fn activity_set_hidden(id: &str, hidden: bool, name: Option<&str>) -> Value {
+    invoke("activity_set_hidden", json!({ "id": id, "hidden": hidden, "name": name })).await.unwrap_or(Value::Null)
+}
+/// The published game changed (`Null` = none).
+pub fn on_activity_changed<F: FnMut(Value) + 'static>(f: F) {
+    listen_json("activity-changed", f);
+}
+/// The full state changed (a hidden game started or ended).
+pub fn on_activity_state<F: FnMut(Value) + 'static>(f: F) {
+    listen_json("activity-state-changed", f);
 }
 pub async fn activity_rescan() -> Value {
     invoke("activity_rescan", json!({})).await.unwrap_or(Value::Null)
@@ -267,8 +319,23 @@ pub async fn http_get_text(url: &str) -> Option<String> {
     invoke("http_get_text", json!({ "url": url })).await.ok().flatten()
 }
 
-pub fn on_ptt<F: FnMut() + 'static>(mut f: F) {
-    listen("ptt-trigger", move |_| f());
+/// `source` is `"hook"` when the key was observed, not swallowed: such a press
+/// also types into a focused text field, and a release event follows.
+#[derive(serde::Deserialize, Default, Clone, Debug)]
+pub struct PttInfo {
+    #[serde(default)]
+    pub source: String,
+}
+
+fn ptt_info(v: JsValue) -> PttInfo {
+    js::from_js(v).unwrap_or_default()
+}
+
+pub fn on_ptt<F: FnMut(PttInfo) + 'static>(mut f: F) {
+    listen("ptt-trigger", move |v| f(ptt_info(v)));
+}
+pub fn on_ptt_release<F: FnMut(PttInfo) + 'static>(mut f: F) {
+    listen("ptt-release", move |v| f(ptt_info(v)));
 }
 
 pub fn is_tauri_event_ok(v: &JsValue) -> bool {

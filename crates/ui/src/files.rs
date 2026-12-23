@@ -2,12 +2,12 @@
 //! L312-330, L5950-5970, L6385-6457, L12542-12965).
 //!
 //! Wire format (unchanged): `file-meta` JSON, then binary chunks
-//! `{"id":…,"fromId":…}|<bytes>` (≤ 64 KiB) over data channels or the MQTT
-//! `teamsync/room/<room>/file` topic, then `file-done`.
+//! `{"id":…,"fromId":…[,"i":n]}|<bytes>` (≤ 64 KiB) over data channels or the
+//! MQTT `teamsync/room/<room>/file` topic, then `file-done`.
 
-use crate::i18n::t;
+use crate::i18n::{t, tv};
 use crate::state::{self, RoomFile};
-use crate::{dom, js, rtc, signaling, storage, toast, util};
+use crate::{dom, rtc, signaling, storage, toast, util};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use wasm_bindgen::JsCast;
@@ -19,6 +19,12 @@ const LARGE_ROOM_FILE_WARN_THRESHOLD: f64 = 250.0 * 1024.0 * 1024.0;
 const ROOM_FILE_WARN_SKIP_KEY: &str = "teamsync_skip_large_file_warning";
 const MAX_PENDING_ROOM_BYTES: usize = 300 * 1024 * 1024;
 const MAX_PENDING_ROOM_FILES: usize = 4;
+/// "Bitti" mesajı son parçalardan önce gelebilir (yedek yol): bu kadar beklenir.
+const FILE_DONE_WAIT_MS: i32 = 8000;
+const STALE_FILE_MS: f64 = 120_000.0;
+const MQTT_WARN_BYTES: f64 = 2.0 * 1024.0 * 1024.0;
+/// Doğrudan kanalı henüz açılmamış üyelere yedek yoldan giden en büyük dosya.
+const MQTT_EXTRA_MAX_BYTES: f64 = 25.0 * 1024.0 * 1024.0;
 const FP_MAX_HIGHLIGHTS: usize = 500;
 const FP_MAX_PREVIEW_BYTES: f64 = 4.0 * 1024.0 * 1024.0;
 
@@ -28,6 +34,8 @@ struct Preview {
     hits: Vec<HtmlElement>,
     index: i64,
     case_sensitive: bool,
+    /// Ekrandaki vurguların hangi metin ve harf ayarıyla çizildiği.
+    rendered: Option<(bool, String)>,
 }
 
 thread_local! {
@@ -46,7 +54,35 @@ pub fn release_chat_blob_urls() {
 }
 
 pub fn clear_buffers() {
-    state::with_mut(|s| s.room_files.clear());
+    for f in state::with_mut(|s| std::mem::take(&mut s.room_files)).into_values() {
+        dom::clear_timeout(f.done_timer);
+    }
+}
+
+/// Tamamlanamayan dosya: ilerleme çubuğu kalkar, alıcıya haber verilir.
+fn drop_room_file(id: &str) {
+    let Some(f) = state::with_mut(|s| s.room_files.remove(id)) else { return };
+    dom::clear_timeout(f.done_timer);
+    remove_file_progress(id);
+    let name = crate::volume::display_name(&f.peer_id, if f.from_name.is_empty() { "?" } else { &f.from_name });
+    toast::warn(&format!("{name} {}", t("toast.transferFailed")));
+}
+
+fn drop_files_where(gone: impl Fn(&RoomFile) -> bool) {
+    let ids: Vec<String> = state::with(|s| s.room_files.iter().filter(|(_, f)| gone(f)).map(|(id, _)| id.clone()).collect());
+    for id in ids {
+        drop_room_file(&id);
+    }
+}
+
+pub fn drop_files_of(peer_id: &str) {
+    drop_files_where(|f| f.peer_id == peer_id);
+}
+
+/// İki dakikadır parça gelmeyen aktarımlar.
+pub fn drop_stale_files() {
+    let now = dom::now();
+    drop_files_where(|f| now - f.last_chunk_at > STALE_FILE_MS);
 }
 
 fn track_blob(url: &str, blob: &Blob, name: &str) {
@@ -68,20 +104,32 @@ pub fn on_room_chunk(peer_id: &str, bytes: &js_sys::Uint8Array, from_dc: bool) {
     let buf = bytes.to_vec();
     let Some((header, chunk)) = split_chunk(&buf) else { return };
     let id = header["id"].as_str().unwrap_or("").to_string();
-    let from = header["fromId"].as_str().unwrap_or("");
+    let from = header["fromId"].as_str().unwrap_or("").to_string();
+    let index = header["i"].as_u64();
     let progress = state::with_mut(|s| {
         let f = s.room_files.get_mut(&id)?;
         let sender_ok = if from_dc { from == peer_id && f.peer_id == peer_id } else { from == f.peer_id };
         if !sender_ok || chunk.len() > CHUNK_SIZE || f.received + chunk.len() > f.size {
             return None;
         }
-        f.chunks.push(js_sys::Uint8Array::from(chunk));
+        // Yedek yolda aynı parça üç sunucudan gelebilir; sıra numarası kopyayı
+        // ayıklar. Doğrudan kanal sıralı ve kayıpsızdır, numara taşımaz.
+        match index {
+            Some(i) if f.parts.contains_key(&i) => return None,
+            Some(i) => {
+                f.parts.insert(i, js_sys::Uint8Array::from(chunk));
+            }
+            None => f.chunks.push(js_sys::Uint8Array::from(chunk)),
+        }
         f.received += chunk.len();
         f.last_chunk_at = dom::now();
-        Some((f.received, f.size))
+        Some((f.received, f.size, f.done_timer != 0))
     });
-    if let Some((r, total)) = progress {
+    if let Some((r, total, done_seen)) = progress {
         update_file_progress(&id, r as f64, total as f64);
+        if done_seen && r == total {
+            finish_file(&from, &id);
+        }
     }
 }
 
@@ -106,9 +154,20 @@ pub fn handle_message(peer_id: &str, ty: &str, msg: &Value) {
             }
             let mut meta = msg.clone();
             meta["name"] = json!(util::safe_file_name(name));
+            let from_name = s.peers.get(peer_id).map(|p| p.borrow().name.clone()).unwrap_or_default();
             s.room_files.insert(
                 id.clone(),
-                RoomFile { peer_id: peer_id.to_string(), meta, size, chunks: Vec::new(), received: 0, last_chunk_at: dom::now() },
+                RoomFile {
+                    peer_id: peer_id.to_string(),
+                    from_name,
+                    meta,
+                    size,
+                    chunks: Vec::new(),
+                    parts: Default::default(),
+                    received: 0,
+                    last_chunk_at: dom::now(),
+                    done_timer: 0,
+                },
             );
             true
         });
@@ -117,22 +176,30 @@ pub fn handle_message(peer_id: &str, ty: &str, msg: &Value) {
         }
         return;
     }
-    // file-done
+    finish_file(peer_id, &id); // file-done
+}
+
+fn finish_file(peer_id: &str, id: &str) {
     let f = state::with_mut(|s| {
-        let f = s.room_files.get(&id)?;
+        let f = s.room_files.get_mut(id)?;
         if f.peer_id != peer_id {
             return None;
         }
-        s.room_files.remove(&id)
+        if f.received != f.size {
+            if f.done_timer == 0 {
+                let id = id.to_string();
+                f.done_timer = dom::set_timeout(FILE_DONE_WAIT_MS, move || drop_room_file(&id));
+            }
+            return None;
+        }
+        s.room_files.remove(id)
     });
     let Some(f) = f else { return };
-    if f.received != f.size {
-        return;
-    }
+    dom::clear_timeout(f.done_timer);
     let name = f.meta["name"].as_str().unwrap_or("dosya").to_string();
     let mime = f.meta["mime"].as_str().unwrap_or("").to_string();
     let parts = js_sys::Array::new();
-    for c in &f.chunks {
+    for c in f.chunks.iter().chain(f.parts.values()) {
         parts.push(c);
     }
     let bag = BlobPropertyBag::new();
@@ -244,33 +311,35 @@ async fn confirm_large_file_send(file: &File) -> bool {
             let m = dom::create("div");
             m.set_id("large-file-warn-modal");
             m.set_class_name("hidden");
-            dom::set_attr(&m, "style", "position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.85); z-index: 10000; display: flex; align-items: center; justify-content: center; backdrop-filter: blur(5px);");
-            m.set_inner_html(r#"
-        <div class="mcard" style="background: #1e293b; border: 1px solid rgba(255,255,255,0.1); border-radius: 12px; box-shadow: 0 8px 32px rgba(0,0,0,0.5); width: 400px; padding: 24px; text-align: center;">
-          <h3 style="margin-top: 0; margin-bottom: 15px; font-size: 20px; color: #f8fafc;">⚠️ Büyük Dosya</h3>
-          <p id="large-file-warn-message" style="margin-bottom: 18px; color: #94a3b8; font-size: 15px; line-height: 1.5;"></p>
-          <label style="display: flex; align-items: center; gap: 8px; margin-bottom: 20px; color: #94a3b8; font-size: 13px; cursor: pointer; justify-content: center;">
+            dom::set_attr(&m, "style", "position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: color-mix(in srgb, var(--bg-dark) 82%, transparent); z-index: 10000; display: flex; align-items: center; justify-content: center;");
+            m.set_inner_html(&format!(r#"
+        <div class="mcard" style="background: var(--bg-card); color: var(--txt-main); border: 1px solid color-mix(in srgb, var(--txt-main) 14%, transparent); border-radius: 8px; box-shadow: none; width: min(400px, calc(100vw - 32px)); padding: 24px; text-align: center;">
+          <h3 style="margin: 0 0 12px; font-size: 18px; color: var(--txt-main); display: flex; align-items: center; justify-content: center; gap: 8px;"><span aria-hidden="true" style="display: inline-flex; color: var(--warn);">{}</span><span id="large-file-warn-title"></span></h3>
+          <p id="large-file-warn-message" style="margin-bottom: 18px; color: var(--txt-mut); font-size: 14px; line-height: 1.5;"></p>
+          <label style="display: flex; align-items: center; gap: 8px; margin-bottom: 20px; color: var(--txt-mut); font-size: 13px; cursor: pointer; justify-content: center;">
             <input type="checkbox" id="large-file-warn-skip" style="width: 16px; height: 16px; cursor: pointer;" />
-            Bir daha gösterme
+            <span id="large-file-warn-skip-label"></span>
           </label>
           <div style="display: flex; gap: 12px; justify-content: center;">
-            <button id="large-file-warn-yes" class="btn-pri" style="flex: 1; padding: 10px; border-radius: 8px; background: #ef4444; border: none; color: white; font-weight: bold; cursor: pointer; transition: 0.2s;">Yine de Gönder</button>
-            <button id="large-file-warn-no" class="btn-sec" style="flex: 1; padding: 10px; border-radius: 8px; background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.2); color: white; font-weight: bold; cursor: pointer; transition: 0.2s;">İptal</button>
+            <button id="large-file-warn-yes" class="btn-pri btn-danger" style="flex: 1; padding: 10px; border-radius: 8px; border: none; font-weight: bold; cursor: pointer; transition: 0.2s;"></button>
+            <button id="large-file-warn-no" class="btn-sec" style="flex: 1; padding: 10px; border-radius: 8px; background: var(--bg-hover); border: 1px solid color-mix(in srgb, var(--txt-main) 16%, transparent); color: var(--txt-main); font-weight: bold; cursor: pointer; transition: 0.2s;"></button>
           </div>
         </div>
-      "#);
+      "#, crate::shell::ui::icon("alert", 20)));
             let _ = dom::body().append_child(&m);
             m
         }
     };
-    dom::set_text_id(
-        "large-file-warn-message",
-        &format!(
-            "\"{}\" dosyası {:.1} MB. Büyük dosyalar gönderim ve alım tarafında yavaş olabilir. Yine de göndermek istiyor musunuz?",
-            file.name(),
-            file.size() / 1024.0 / 1024.0
-        ),
-    );
+    for (id, key) in [
+        ("large-file-warn-title", "largeFile.title"),
+        ("large-file-warn-skip-label", "largeFile.skip"),
+        ("large-file-warn-yes", "largeFile.send"),
+        ("large-file-warn-no", "common.cancel"),
+    ] {
+        dom::set_text_id(id, &t(key));
+    }
+    let mb = format!("{:.1}", file.size() / 1024.0 / 1024.0);
+    dom::set_text_id("large-file-warn-message", &tv("largeFile.body", &[("name", &file.name()), ("size", &mb)]));
     dom::set_checked("large-file-warn-skip", false);
     dom::remove_class(&modal, "hidden");
     let (tx, rx) = crate::modals::futures_oneshot::<bool>();
@@ -297,84 +366,160 @@ async fn confirm_large_file_send(file: &File) -> bool {
     yes
 }
 
-fn chunk_message(file_id: &str, my_id: &str, chunk: &[u8]) -> Vec<u8> {
-    let mut out = json!({ "id": file_id, "fromId": my_id }).to_string().into_bytes();
+/// Alıcı başlığı ilk 100 baytta arar: kimlikler bu yüzden tiresizdir.
+fn chunk_message(file_id: &str, my_id: &str, index: Option<u64>, chunk: &[u8]) -> Vec<u8> {
+    let mut head = json!({ "id": file_id, "fromId": my_id });
+    if let Some(i) = index {
+        head["i"] = json!(i);
+    }
+    let mut out = head.to_string().into_bytes();
     out.push(b'|');
     out.extend_from_slice(chunk);
     out
 }
 
-async fn read_slice(file: &File, start: f64, end: f64) -> Option<Vec<u8>> {
-    let blob = file.slice_with_f64_and_f64(start, end).ok()?;
+/// None: dosya gönderim sırasında silinmiş/taşınmış.
+async fn read_slice(file: &File, start: f64) -> Option<Vec<u8>> {
+    let blob = file.slice_with_f64_and_f64(start, (start + CHUNK_SIZE as f64).min(file.size())).ok()?;
     let buf = JsFuture::from(blob.array_buffer()).await.ok()?;
-    Some(js_sys::Uint8Array::new(&buf).to_vec())
+    Some(js_sys::Uint8Array::new(&buf).to_vec()).filter(|b| !b.is_empty())
+}
+
+fn new_file_id() -> String {
+    util::uuid().replace('-', "")
+}
+
+fn still_in(room: &str) -> bool {
+    state::with(|s| s.room == room)
+}
+
+fn file_meta(file: &File, id: &str) -> Value {
+    json!({ "type": "file-meta", "id": id, "name": file.name(), "size": file.size() as u64, "mime": file.type_() })
+}
+
+fn is_open(dc: &RtcDataChannel) -> bool {
+    dc.ready_state() == RtcDataChannelState::Open
+}
+
+/// Dosyayı odaya gönderir; false = okunamadı, bağlantı koptu ya da odadan çıkıldı.
+async fn deliver(file: &File, id: &str, room: &str) -> bool {
+    let (mut open, mut waiting) = (Vec::new(), Vec::new());
+    for (peer_id, p) in state::peers() {
+        match p.borrow().dc.clone().filter(is_open) {
+            Some(dc) => open.push(dc),
+            None => waiting.push(peer_id),
+        }
+    }
+    if open.is_empty() {
+        return waiting.is_empty() || send_over_mqtt(file, id, room, None).await;
+    }
+    let meta = file_meta(file, id).to_string();
+    for dc in &open {
+        let _ = dc.send_with_str(&meta);
+    }
+    let (my_id, size) = (state::my_id(), file.size());
+    let mut offset = 0.0;
+    while offset < size {
+        let Some(chunk) = read_slice(file, offset).await else { return false };
+        open.retain(is_open);
+        if open.is_empty() {
+            return false;
+        }
+        let msg = chunk_message(id, &my_id, None, &chunk);
+        for dc in &open {
+            // Kapanan kanalda bufferedAmount sıfırlanmaz: yalnızca açıkken beklenir,
+            // yoksa biri ayrılınca gönderim herkes için sonsuza dek duruyordu.
+            while is_open(dc) && dc.buffered_amount() > 2 * 1024 * 1024 {
+                dom::sleep(50).await;
+            }
+            let _ = dc.send_with_u8_array(&msg);
+        }
+        offset += chunk.len() as f64;
+        update_file_progress(id, offset, size);
+    }
+    let done = json!({ "type": "file-done", "id": id }).to_string();
+    for dc in &open {
+        let _ = dc.send_with_str(&done);
+    }
+    // Doğrudan kanalı henüz açılmamış üyeler dosyayı hiç görmüyordu.
+    if !waiting.is_empty() && size <= MQTT_EXTRA_MAX_BYTES {
+        send_over_mqtt(file, &new_file_id(), room, Some(&waiting)).await;
+    }
+    true
+}
+
+/// Yedek yol. `only`: yalnızca bu üyeler (parçaları diğerleri tanımaz, yok sayar).
+async fn send_over_mqtt(file: &File, id: &str, room: &str, only: Option<&[String]>) -> bool {
+    if !signaling::connected() || !still_in(room) {
+        return false;
+    }
+    let size = file.size();
+    if size > MQTT_WARN_BYTES {
+        toast::warn(&t("toast.largeFileMqttWarning"));
+    }
+    let announce = |msg: Value| match only {
+        Some(ids) => ids.iter().for_each(|p| rtc::broadcast_to(p, msg.clone())),
+        None => rtc::broadcast(msg),
+    };
+    announce(file_meta(file, id));
+    let (topic, my_id) = (format!("teamsync/room/{room}/file"), state::my_id());
+    let (mut offset, mut index) = (0.0, 0);
+    while offset < size {
+        let Some(chunk) = read_slice(file, offset).await else { return false };
+        // Bu arada odadan çıkıldıysa parçalar başka odanın konusuna gitmesin.
+        if !still_in(room) {
+            return false;
+        }
+        // QoS 1: plain QoS 0 silently lost chunks.
+        signaling::publish_bytes(&topic, &chunk_message(id, &my_id, Some(index), &chunk));
+        index += 1;
+        offset += chunk.len() as f64;
+        update_file_progress(id, offset, size);
+        dom::sleep(15).await;
+    }
+    if still_in(room) {
+        announce(json!({ "type": "file-done", "id": id }));
+    }
+    true
 }
 
 pub async fn send_file(file: File) {
-    if file.size() > LARGE_ROOM_FILE_WARN_THRESHOLD && !confirm_large_file_send(&file).await {
+    let (name, size, mime) = (file.name(), file.size(), file.type_());
+    // Boş dosyayı (sürüklenen klasör de 0 görünür) ve sınırı aşanı alıcı reddeder.
+    if size <= 0.0 {
+        toast::warn(&tv("toast.fileEmpty", &[("name", &name)]));
         return;
     }
-    let id = util::uuid();
-    let (name, size, mime) = (file.name(), file.size(), file.type_());
+    if size > MAX_PENDING_ROOM_BYTES as f64 {
+        toast::warn(&tv("toast.roomFileTooLarge", &[("name", &name), ("max", &(MAX_PENDING_ROOM_BYTES / 1024 / 1024))]));
+        return;
+    }
+    if size > LARGE_ROOM_FILE_WARN_THRESHOLD && !confirm_large_file_send(&file).await {
+        return;
+    }
+    let room = state::with(|s| s.room.clone());
+    if room.is_empty() {
+        return;
+    }
+    let id = new_file_id();
     append_file_msg(&id, &name, size, &mime);
-    let my_id = state::my_id();
-    let open: Vec<RtcDataChannel> = state::peers()
-        .iter()
-        .filter_map(|(_, p)| p.borrow().dc.clone())
-        .filter(|dc| dc.ready_state() == RtcDataChannelState::Open)
-        .collect();
-    let meta = json!({ "type": "file-meta", "id": id, "name": name, "size": size as u64, "mime": mime });
-    if !open.is_empty() {
-        for dc in &open {
-            let _ = dc.send_with_str(&meta.to_string());
+    let sent = deliver(&file, &id, &room).await;
+    remove_file_progress(&id);
+    if !sent {
+        if still_in(&room) {
+            toast::warn(&tv("toast.fileSendFailed", &[("name", &name)]));
         }
-        let mut offset = 0.0;
-        while offset < size {
-            let Some(chunk) = read_slice(&file, offset, (offset + CHUNK_SIZE as f64).min(size)).await else { break };
-            let msg = chunk_message(&id, &my_id, &chunk);
-            for dc in &open {
-                if dc.ready_state() == RtcDataChannelState::Open {
-                    while dc.buffered_amount() > 2 * 1024 * 1024 {
-                        dom::sleep(50).await;
-                    }
-                    let _ = dc.send_with_u8_array(&msg);
-                }
-            }
-            offset += chunk.len() as f64;
-            update_file_progress(&id, offset, size);
-        }
-        for dc in &open {
-            let _ = dc.send_with_str(&json!({ "type": "file-done", "id": id }).to_string());
-        }
-    } else if signaling::connected() && crate::room::in_room() {
-        if size > 2.0 * 1024.0 * 1024.0 {
-            toast::warn(&t("toast.largeFileMqttWarning"));
-        }
-        rtc::broadcast(meta);
-        let topic = format!("teamsync/room/{}/file", state::with(|s| s.room.clone()));
-        let mut offset = 0.0;
-        while offset < size {
-            let Some(chunk) = read_slice(&file, offset, (offset + CHUNK_SIZE as f64).min(size)).await else { break };
-            // QoS 1: plain QoS 0 silently lost chunks.
-            signaling::publish_bytes(&topic, &chunk_message(&id, &my_id, &chunk));
-            offset += chunk.len() as f64;
-            update_file_progress(&id, offset, size);
-            dom::sleep(15).await;
-        }
-        rtc::broadcast(json!({ "type": "file-done", "id": id }));
+        return;
     }
     if let Some(div) = dom::by_id(&format!("file-{id}")) {
-        remove_file_progress(&id);
         let url = util::object_url(&file);
         track_blob(&url, &file, &name);
         render_file_ready(&div, &url, &file, &name, &mime);
     }
 }
 
-pub fn init_file_transfer() {
-    if BOUND.with(|b| b.replace(true)) {
-        return;
-    }
+/// Açılışta bir kez bağlanır: ilk odaya girilmeden de DM'e dosya bırakılabilsin.
+pub fn init_drop() {
     let overlay = dom::by_id("drop-overlay");
     let doc = dom::document();
     if let Some(o) = overlay.clone() {
@@ -404,10 +549,16 @@ pub fn init_file_transfer() {
             "dm" => dom::spawn(async move {
                 crate::dm::send_dm_file(file).await;
             }),
-            "call" => dom::spawn(send_file(file)),
+            "call" if crate::room::in_room() => dom::spawn(send_file(file)),
             _ => {}
         }
     });
+}
+
+pub fn init_file_transfer() {
+    if BOUND.with(|b| b.replace(true)) {
+        return;
+    }
     dom::on_click("fbtn", |e| {
         let anchor = e.current_target().and_then(|t| t.dyn_into::<HtmlElement>().ok());
         if !anchor.is_some_and(|a| crate::media::open_attachment_menu(&a, "finput", "room")) {
@@ -417,12 +568,13 @@ pub fn init_file_transfer() {
     if let Some(fi) = dom::input("finput") {
         let f2 = fi.clone();
         dom::on_el(&fi, "change", move |_| {
-            if let Some(file) = f2.files().and_then(|l| l.get(0)) {
+            let file = f2.files().and_then(|l| l.get(0));
+            f2.set_value(""); // aynı dosya ikinci kez seçilince olay hiç gelmiyordu
+            if let Some(file) = file {
                 dom::spawn(send_file(file));
             }
         });
     }
-    init_file_preview_modal();
 }
 
 // ---------------------------------------------------------------- preview
@@ -483,6 +635,7 @@ fn render_highlights(query: &str) {
         let mut f = f.borrow_mut();
         f.hits.clear();
         f.index = -1;
+        f.rendered = Some((cs, query.to_string()));
     });
     if query.is_empty() {
         dom::set_text(&text_el, &raw);
@@ -664,9 +817,20 @@ fn init_file_preview_modal() {
         if k.key() == "Enter" {
             e.prevent_default();
             FP_DEBOUNCE.with(|d| d.clear());
-            render_highlights(&i3.value());
-            let cur = FP.with(|f| f.borrow().index);
-            go_to_hit(cur + if k.shift_key() { -1 } else { 1 });
+            // Yeniden çizmek ilk eşleşmeye döndürür: yalnızca arama değiştiyse çizilir.
+            let query = i3.value();
+            let (cur, fresh) = FP.with(|f| {
+                let f = f.borrow();
+                (f.index, f.rendered.as_ref() == Some(&(f.case_sensitive, query.clone())))
+            });
+            if fresh {
+                go_to_hit(cur + if k.shift_key() { -1 } else { 1 });
+            } else {
+                render_highlights(&query);
+                if k.shift_key() {
+                    go_to_hit(-1);
+                }
+            }
         } else if k.key() == "Escape" {
             e.stop_propagation();
             let _ = i3.blur();
@@ -704,5 +868,16 @@ fn init_file_preview_modal() {
             input.select();
         }
     });
-    let _ = js::obj();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_header_fits() {
+        let msg = chunk_message(&"a".repeat(32), &"b".repeat(36), Some(9999), b"x|y");
+        let (head, body) = split_chunk(&msg).expect("başlık ilk 100 baytta olmalı");
+        assert_eq!((head["i"].as_u64(), body), (Some(9999), &b"x|y"[..]));
+    }
 }

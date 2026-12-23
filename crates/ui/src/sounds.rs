@@ -1,13 +1,15 @@
 //! UI sound effects and call ring tones, synthesised with Web Audio
 //! (port of playNote / playSound / playRingOnce / start|stopRingLoop).
 
-use crate::dom;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use web_sys::*;
 
 thread_local! {
     static CTX: RefCell<Option<AudioContext>> = const { RefCell::new(None) };
-    static RING: dom::Interval = const { dom::Interval::new() };
+    static RING_OWNER: Cell<u32> = const { Cell::new(0) };
+    /// Çalan zil bir çalma sesi ("ringback") ise başladığı an, değilse 0.
+    static RINGBACK_AT: Cell<f64> = const { Cell::new(0.0) };
+    static SINK: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 fn ctx() -> Option<AudioContext> {
@@ -19,7 +21,25 @@ fn ctx() -> Option<AudioContext> {
         c.clone()
     })?;
     crate::audio::resume_if_suspended(&c);
+    apply_speaker(&c);
     Some(c)
+}
+
+// Arayüz sesleri de Ayarlar'da seçilen hoparlörden çıkar.
+fn apply_speaker(c: &AudioContext) {
+    let id = crate::settings::active_speaker_device_id();
+    if SINK.with(|s| *s.borrow() == id) || !crate::js::has(c.as_ref(), "setSinkId") {
+        return;
+    }
+    SINK.with(|s| *s.borrow_mut() = id.clone());
+    let c = c.clone();
+    crate::dom::spawn(async move {
+        if crate::js::call_async(c.as_ref(), "setSinkId", &[id.into()]).await.is_err() {
+            // Aygıt takılı değil: varsayılandan çalar, sonraki seste yeniden denenir.
+            SINK.with(|s| s.borrow_mut().clear());
+            let _ = crate::js::call_async(c.as_ref(), "setSinkId", &["".into()]).await;
+        }
+    });
 }
 
 fn note(ctx: &AudioContext, freq: f32, start: f64, dur: f64) {
@@ -52,40 +72,37 @@ pub fn play(kind: &str) {
     }
 }
 
-/// 'ring' = incoming call (two-tone), 'ringback' = outgoing (long beep).
-fn ring_once(kind: &str) {
-    let Some(c) = ctx() else { return };
-    let t = c.current_time() + 0.02;
-    if kind == "ringback" {
-        note(&c, 440.0, t, 0.9);
-        note(&c, 480.0, t, 0.9);
-    } else {
-        for (i, d) in [0.0, 0.25, 0.5, 0.75].iter().enumerate() {
-            note(&c, if i % 2 == 1 { 659.0 } else { 784.0 }, t + d, 0.2);
-        }
+/// Zil sahibi: `start_ring_loop` bir jeton döndürür; jetonla durdurmak yalnızca
+/// o zil hâlâ çalıyorsa etkilidir (gelen arama kartını kapatmak, kendi giden
+/// aramanın çalma sesini susturmasın). `None` her zili durdurur.
+pub fn stop_ring_loop(token: Option<u32>) {
+    if token.is_some_and(|t| t != RING_OWNER.with(|o| o.get())) {
+        return;
+    }
+    RINGBACK_AT.with(|r| r.set(0.0));
+    crate::call_sounds::stop();
+}
+
+// Yalnızca çalma sesini durdurur, gelen arama ziline
+// dokunmaz. `min_age_ms`: bundan daha yeni başlamış olan kalır.
+pub fn stop_ringback(min_age_ms: f64) {
+    let at = RINGBACK_AT.with(|r| r.get());
+    if at > 0.0 && crate::dom::now() - at >= min_age_ms {
+        stop_ring_loop(None);
     }
 }
 
-pub fn stop_ring_loop() {
-    RING.with(|r| r.clear());
-}
-
-/// Stops by itself after `max_ms`; calling again replaces the previous loop.
-pub fn start_ring_loop(kind: &str, max_ms: f64) {
-    stop_ring_loop();
-    ring_once(kind);
-    let period = if kind == "ringback" { 3000 } else { 2200 };
-    let started = dom::now();
-    let kind = kind.to_string();
-    RING.with(|r| {
-        r.set(period, move || {
-            if dom::now() - started >= max_ms {
-                stop_ring_loop();
-                return;
-            }
-            ring_once(&kind);
-        })
+/// `max_ms` sonra kendiliğinden durur; yeniden çağrılırsa öncekinin yerini alır.
+/// Sesin kendisi `call_sounds` içinde (Ayarlar > Ses > Arama sesleri).
+pub fn start_ring_loop(kind: &str, max_ms: f64) -> u32 {
+    stop_ring_loop(None);
+    let token = RING_OWNER.with(|o| {
+        o.set(o.get().wrapping_add(1).max(1));
+        o.get()
     });
+    RINGBACK_AT.with(|r| r.set(if kind == "ringback" { crate::dom::now() } else { 0.0 }));
+    crate::call_sounds::start(kind, max_ms);
+    token
 }
 
 /// Click-time unlock for the effects context (autoplay policy).

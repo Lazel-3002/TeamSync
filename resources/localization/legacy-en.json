@@ -151,7 +151,6 @@
  "Başlatınca boşlukları botla doldur": "Fill empty seats with bots when starting",
  "En az 2 oyuncu gerekli. Arkadaşlarının katılmasını bekle…": "At least 2 players are required. Waiting for friends to join…",
  "HIZLI ANKET": "QUICK POLL",
- "TEAMSYNC KARAR ALANI": "TEAMSYNC DECISION SPACE",
  "CANLI ÖNİZLEME": "LIVE PREVIEW",
  "HAZIRLANIYOR": "PREPARING",
  "Oylar oda içinde canlı ve eş zamanlı güncellenir.": "Votes update live and simultaneously in the room.",
@@ -197,7 +196,6 @@
  "Her katılımcının tek oy hakkı var.": "Each participant has one vote.",
  "Sonuç bekleniyor": "Waiting for results",
  "İlk sonuç burada görünecek.": "The first result will appear here.",
- "TEAMSYNC OYUNU": "TEAMSYNC GAME",
  "01 · ÇARKI HAZIRLA": "01 · PREPARE THE WHEEL",
  "Kararı çarka bırak. En az 2, en fazla 15 seçenek kullanabilirsin.": "Leave the decision to the wheel. You can use at least 2 and at most 15 options.",
  "Takımlar": "Teams",
@@ -277,7 +275,6 @@
  "Geçerli bir ID girin.": "Enter a valid ID.",
  "Bu kişi zaten arkadaşın!": "This person is already your friend!",
  "Lütfen bir Sunucu ID girin!": "Enter a Server ID!",
- "TeamSync'ten ayrılmak istermisiniz?": "Do you want to leave TeamSync?",
  "Emin misiniz?": "Are you sure?",
  "metered.ca'dan ücretsiz hesap açıp buraya TURN bilgilerinizi girin. Kolay yol: Metered panelindeki \"credentials API\" adresini (https://...metered.live/api/v1/turn/credentials?apiKey=...) URL alanına yapıştırın, kullanıcı adı/şifre boş kalabilir. Odada TEK kişinin girmesi yeterli — diğerlerine otomatik paylaşılır.": "Create a free account at metered.ca and enter your TURN details here. The easiest way is to paste the credentials API URL from the Metered panel (https://...metered.live/api/v1/turn/credentials?apiKey=...) into the URL field; username and password may be left blank. Only one person in the room needs to enter it — it is shared automatically with everyone else.",
  "Botu Kaldır": "Remove Bot",
@@ -683,5 +680,8 @@
  "Şans çarkı": "Lucky wheel",
  "İsim-Şehir etkinliği": "Name-City activity",
  "Görev Sonlandır": "Force quit",
- "Büyüt/Küçült": "Maximize/Restore"
+ "Büyüt/Küçült": "Maximize/Restore",
+ "KANKORD KARAR ALANI": "KANKORD DECISION SPACE",
+ "KANKORD OYUNU": "KANKORD GAME",
+ "Kankord'dan ayrılmak istermisiniz?": "Do you want to leave Kankord?"
 }

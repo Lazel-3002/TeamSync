@@ -3,7 +3,7 @@
 //! game, publishes it in presence and renders Settings → Activity.
 
 use crate::i18n::{t, tv};
-use crate::shell::ui::{esc, game_art_html, since_html, GAMEPAD_SVG};
+use crate::shell::ui::{esc, game_art_html, icon, since_html, GAMEPAD_SVG};
 use crate::{bridge, dom};
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -140,15 +140,33 @@ fn source_label(source: &str) -> String {
     })
 }
 
+/// Gizle / göster düğmesi: yön düğmenin kendisinde durur (`data-action`).
+fn toggle_btn(id: &str, is_hidden: bool, name: &str) -> String {
+    format!(
+        r#"<button type="button" class="btn-sec btn-sm act-toggle-hidden" data-hid="{}" data-action="{}" data-name="{}">{}</button>"#,
+        esc(id),
+        if is_hidden { "show" } else { "hide" },
+        esc(name),
+        esc(&t(if is_hidden { "activity.show" } else { "activity.hide" }))
+    )
+}
+
 pub async fn render_settings() {
     let Some(root) = dom::by_id("settings-activity-root") else { return };
-    let cached = ST.with(|s| s.borrow().last_state.clone());
-    let s = match cached {
+    // Her açılışta taze durum okunur: eski önbellekle (ya da hiç durum yokken)
+    // gizle/göster yanlış yöne çevriliyordu.
+    let s = match refresh_state().await {
         Some(s) => s,
-        None => refresh_state().await.unwrap_or_else(|| json!({ "enabled": true, "custom": [], "hidden": [] })),
+        None => ST.with(|s| s.borrow().last_state.clone()).unwrap_or_else(|| json!({ "enabled": true, "custom": [], "hidden": [], "hiddenGames": [] })),
     };
     let cur = ST.with(|st| st.borrow().current.clone());
     let hidden: HashSet<String> = s["hidden"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+    // Eski kabuk yalnızca kimlik dizisi verir.
+    let hidden_games: Vec<Value> = match s["hiddenGames"].as_array() {
+        Some(list) => list.clone(),
+        None => s["hidden"].as_array().into_iter().flatten().map(|id| json!({ "id": id, "name": "", "steamAppId": 0 })).collect(),
+    };
+    let hidden_cur = Some(s["hiddenCurrent"].clone()).filter(|h| cur.is_none() && h.is_object());
     let custom_rows: String = s["custom"]
         .as_array()
         .into_iter()
@@ -160,40 +178,63 @@ pub async fn render_settings() {
                 r#"
       <div class="act-game-row" data-id="{id}">
         <span class="act-game-icon">{GAMEPAD_SVG}</span>
-        <div class="act-game-copy"><strong>{}</strong><small>{}</small></div>
-        <button type="button" class="btn-sec btn-sm act-toggle-hidden" data-hid="{}">{}</button>
+        <div class="act-game-copy"><strong>{}</strong><small>{}{}</small></div>
+        {}
         <button type="button" class="btn-sec btn-sm act-remove" data-id="{id}">{}</button>
       </div>"#,
                 esc(g["name"].as_str().unwrap_or("")),
                 esc(g["exe"].as_str().unwrap_or("")),
-                esc(&hid),
-                esc(&t(if hidden.contains(&hid) { "activity.show" } else { "activity.hide" })),
+                if hidden.contains(&hid) { format!(" · {}", esc(&t("activity.hiddenBadge"))) } else { String::new() },
+                toggle_btn(&hid, hidden.contains(&hid), g["name"].as_str().unwrap_or("")),
                 esc(&t("activity.removeGame")),
                 id = esc(id),
             )
         })
         .collect();
-    let hidden_rows: String = hidden
+    let hidden_rows: String = hidden_games
         .iter()
-        .filter(|id| !id.starts_with("custom:"))
-        .map(|id| {
-            let short = ["steam:", "epic:", "known:"].iter().find_map(|p| id.strip_prefix(p)).unwrap_or(id);
+        .map(|h| {
+            let id = h["id"].as_str().unwrap_or("");
+            let name = h["name"].as_str().unwrap_or("");
+            let source = ["steam", "epic", "known", "custom"].iter().find(|p| id.strip_prefix(**p).is_some_and(|r| r.starts_with(':'))).copied().unwrap_or("custom");
             format!(
                 r#"
-      <div class="act-game-row muted-row">
-        <span class="act-game-icon">{GAMEPAD_SVG}</span>
-        <div class="act-game-copy"><strong>{}</strong><small>{}</small></div>
-        <button type="button" class="btn-sec btn-sm act-toggle-hidden" data-hid="{}">{}</button>
+      <div class="act-game-row act-hidden-row" data-hidden-id="{}">
+        {}
+        <div class="act-game-copy">
+          <strong>{}</strong>
+          <small>{}{}</small>
+        </div>
+        {}
       </div>"#,
-                esc(short),
                 esc(id),
-                esc(id),
-                esc(&t("activity.show"))
+                game_art_html(h["steamAppId"].as_i64().unwrap_or(0), None, 36),
+                esc(&if name.is_empty() { t("activity.hiddenUnknown") } else { name.to_string() }),
+                esc(&source_label(source)),
+                if name.is_empty() { format!(" · {}", esc(&tv("activity.hiddenIdLabel", &[("id", &id)]))) } else { String::new() },
+                toggle_btn(id, true, name)
             )
         })
         .collect();
-    let current_html = match &cur {
-        Some(g) => format!(
+    let current_html = match (&cur, &hidden_cur) {
+        (None, Some(h)) => format!(
+            r#"
+          {}
+          <div class="act-current-copy">
+            <strong>{}</strong>
+            <small>{}</small>
+            <span class="act-hidden-pill">{} {}</span>
+          </div>
+          {}
+        "#,
+            game_art_html(h["steamAppId"].as_i64().unwrap_or(0), h["icon"].as_str(), 64),
+            esc(h["name"].as_str().unwrap_or("")),
+            esc(&t("activity.hiddenRunning")),
+            icon("eyeOff", 13),
+            esc(&t("activity.hiddenBadge")),
+            toggle_btn(h["id"].as_str().unwrap_or(""), true, h["name"].as_str().unwrap_or(""))
+        ),
+        (Some(g), _) => format!(
             r#"
           {}
           <div class="act-current-copy">
@@ -201,16 +242,15 @@ pub async fn render_settings() {
             <small>{}</small>
             <span class="act-current-time">{GAMEPAD_SVG} {}</span>
           </div>
-          <button type="button" class="btn-sec btn-sm act-toggle-hidden" data-hid="{}">{}</button>
+          {}
         "#,
             game_art_html(g.steam_app_id, Some(&g.icon), 64),
             esc(&g.name),
             esc(&source_label(&g.source)),
             since_html(g.started_at, ""),
-            esc(&g.id),
-            esc(&t("activity.hide"))
+            toggle_btn(&g.id, false, &g.name)
         ),
-        None => format!(
+        (None, None) => format!(
             r#"
           <span class="ts-game-art" style="--gs:64px"><span class="ts-game-fallback">{GAMEPAD_SVG}</span></span>
           <div class="act-current-copy"><strong>{}</strong><small>{}</small></div>
@@ -219,11 +259,9 @@ pub async fn render_settings() {
             esc(&t("activity.noneDesc"))
         ),
     };
-    let list = if custom_rows.is_empty() && hidden_rows.is_empty() {
-        format!(r#"<p class="muted">{}</p>"#, esc(&t("activity.registeredEmpty")))
-    } else {
-        format!("{custom_rows}{hidden_rows}")
-    };
+    let or_empty = |rows: String, key: &str| if rows.is_empty() { format!(r#"<p class="muted">{}</p>"#, esc(&t(key))) } else { rows };
+    let list = or_empty(custom_rows, "activity.registeredEmpty");
+    let hidden_list = or_empty(hidden_rows, "activity.hiddenEmpty");
     let count = s["gameCount"].as_u64().unwrap_or(0);
     root.set_inner_html(&format!(
         r#"
@@ -244,6 +282,8 @@ pub async fn render_settings() {
       </div>
       <h3 class="settings-section-title">{}</h3>
       <div class="settings-card act-list">{list}</div>
+      <h3 class="settings-section-title">{}</h3>
+      <div class="settings-card act-list act-hidden-list" id="act-hidden-list">{hidden_list}</div>
       <div class="act-footer">
         <button type="button" class="btn-sec" id="act-rescan">{}</button>
         <span class="muted" id="act-rescan-status">{}</span>
@@ -258,6 +298,7 @@ pub async fn render_settings() {
         esc(&t("activity.addName")),
         esc(&t("activity.add")),
         esc(&t("activity.registered")),
+        esc(&t("activity.hiddenTitle")),
         esc(&t("activity.rescan")),
         if count > 0 { esc(&tv("activity.rescanDone", &[("n", &count)])) } else { String::new() },
     ));
@@ -293,13 +334,15 @@ fn bind_settings(root: &web_sys::HtmlElement) {
     }
     for b in dom::qsa_in(root, ".act-toggle-hidden") {
         let id = dom::data(&b, "hid").unwrap_or_default();
+        let name = dom::data(&b, "name").unwrap_or_default();
+        let hide = dom::data(&b, "action").as_deref() == Some("hide");
+        let b2 = b.clone();
         dom::on_el(&b, "click", move |_| {
-            let id = id.clone();
+            dom::set_attr(&b2, "disabled", "");
+            let (id, name) = (id.clone(), name.clone());
             dom::spawn(async move {
-                let is_hidden = ST.with(|s| {
-                    s.borrow().last_state.as_ref().is_some_and(|l| l["hidden"].as_array().is_some_and(|h| h.iter().any(|v| v.as_str() == Some(id.as_str()))))
-                });
-                store_state(bridge::activity_set_hidden(&id, !is_hidden).await);
+                let next = bridge::activity_set_hidden(&id, hide, Some(&name)).await;
+                store_state(next);
                 render_settings().await;
             });
         });
@@ -382,6 +425,15 @@ pub fn init() {
     bridge::listen_json::<Value, _>("activity-changed", |a| {
         if !ST.with(|s| s.borrow().injected) {
             set_current(&a);
+        }
+    });
+    // Gizli oyun başlayınca/kapanınca Ayarlar sayfası güncel kalsın.
+    bridge::listen_json::<Value, _>("activity-state-changed", |s| {
+        if s.is_object() {
+            store_state(s);
+            if is_settings_open() {
+                dom::spawn(render_settings());
+            }
         }
     });
     dom::set_timeout(1500, || {

@@ -1,4 +1,4 @@
-//! TeamSync desktop shell — the Rust replacement for the Electron main process.
+//! Kankord desktop shell — the Rust replacement for the Electron main process.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -8,9 +8,13 @@ mod browser;
 mod deeplink;
 mod diag;
 mod discovery;
+mod dns;
 mod downloads;
 mod hooks;
 mod identity;
+mod instance;
+mod keyscan;
+mod migrate;
 mod netdiag;
 mod notify;
 mod paths;
@@ -20,6 +24,7 @@ mod secure;
 mod settings;
 mod shell;
 mod state;
+mod store;
 mod tray;
 mod updater;
 mod wins;
@@ -40,10 +45,36 @@ pub fn force_quit(app: &AppHandle) {
 
 pub fn cleanup_and_exit(app: &AppHandle) {
     power::set_voice_session(false);
-    remote::set_enabled(false);
+    remote::shutdown();
     discovery::stop();
     hooks::unregister_ptt();
     app.exit(0);
+}
+
+/// Another start of the app: shows the window and opens its link, if any.
+fn on_second_start(app: &AppHandle, msg: deeplink::Message) -> bool {
+    let st = app.state::<AppState>();
+    if st.is_quitting() {
+        return false;
+    }
+    let link = match msg {
+        deeplink::Message::Link(l) => Some(l),
+        deeplink::Message::Show => None,
+    };
+    if link.is_some() {
+        *st.pending_deep_link.lock() = link.clone();
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        wins::show_main(&h);
+        if let Some(l) = link {
+            wins::emit_main(&h, "deep-link", l);
+        }
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(std::time::Duration::from_secs(3));
+    true
 }
 
 fn main() {
@@ -52,19 +83,13 @@ fn main() {
     if args.iter().any(|a| a == "--diagnose-net") {
         std::process::exit(netdiag::run(&args));
     }
-    let paths = paths::init();
     let deep_link = deeplink::from_args(args.iter().skip(1).cloned());
-
-    // A link opened from outside starts a new process: hand it to the running
-    // instance and leave (if there is none, this instance opens it itself).
-    if paths.second_instance {
-        if let Some(link) = &deep_link {
-            if deeplink::forward_to_primary(link) {
-                paths.cleanup();
-                return;
-            }
-        }
+    // Zaten çalışıyorsa pencere öne getirildi ve bağlantı iletildi; burada iş yok.
+    if paths::init(&args, deep_link.as_deref()).is_none() {
+        return;
     }
+    identity::upgrade_files();
+    migrate::init();
 
     let hw = settings::hardware_acceleration();
     let browser_args = wv2::browser_args(hw, &settings::dns_provider());
@@ -100,6 +125,11 @@ fn main() {
             commands::get_device_id,
             commands::get_device_info,
             commands::get_account_code,
+            commands::get_account_channel_key,
+            commands::code_rotation,
+            commands::backup_key,
+            commands::account_identity,
+            commands::net_dns_check,
             commands::import_account_code,
             commands::forget_imported_account,
             commands::window_min,
@@ -117,6 +147,7 @@ fn main() {
             commands::unregister_ptt,
             commands::notify,
             commands::set_remote_control,
+            commands::set_share_target,
             commands::update_control_pointer,
             commands::set_control_owner,
             commands::remote_input,
@@ -130,6 +161,10 @@ fn main() {
             commands::activity_remove_custom,
             commands::activity_set_hidden,
             commands::activity_rescan,
+            migrate::migration_available,
+            migrate::migration_prepare,
+            migrate::migration_read,
+            migrate::migration_finish,
             browser::sb_bounds,
             browser::sb_navigate,
             browser::sb_url,
@@ -151,22 +186,18 @@ fn main() {
             power::start(handle.clone());
             activity::init(handle.clone());
             updater::start(handle.clone());
-            if !paths::get().second_instance {
+            let p = paths::get();
+            if p.owns_base() {
                 let h = handle.clone();
-                deeplink::listen(move |link| {
-                    *h.state::<AppState>().pending_deep_link.lock() = Some(link.clone());
-                    let h2 = h.clone();
-                    let _ = h.run_on_main_thread(move || {
-                        wins::show_main(&h2);
-                        wins::emit_main(&h2, "deep-link", link);
-                    });
-                });
-                deeplink::register();
+                deeplink::listen(deeplink::pipe_name(&p.base, p.isolated), move |msg| on_second_start(&h, msg));
+                if !p.isolated {
+                    deeplink::register();
+                }
             }
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error while building TeamSync");
+        .expect("error while building Kankord");
 
     app.run(|app, event| match event {
         // Closing the main window only hides it (tray app); quitting is explicit.

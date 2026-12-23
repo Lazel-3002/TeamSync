@@ -1,5 +1,5 @@
 //! Group chat view: header with call area, grouped messages with reactions,
-//! member panel, create/add-members popovers, incoming call ring
+//! member panel, create/add-members picker, incoming call ring
 //! (port of js/ui/group-view.js).
 
 use crate::i18n::{format_time, t, tv};
@@ -9,12 +9,12 @@ use crate::{dom, state, storage, toast};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, HtmlElement, HtmlInputElement};
 
 const PANEL_KEY: &str = "teamsync_group_members_panel";
 const GROUP_GAP: f64 = 7.0 * 60.0 * 1000.0;
-const PHONE_SVG: &str = r#"<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></svg>"#;
 const REACT_SVG: &str = r#"<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>"#;
 const TRASH_SVG: &str = r#"<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>"#;
 const CROWN_SVG: &str = r##"<svg viewBox="0 0 24 24" width="14" height="14" fill="#f0b232" stroke="none"><path d="M2 7l5 5 5-8 5 8 5-5-2 12H4z"/></svg>"##;
@@ -22,8 +22,19 @@ const CROWN_SVG: &str = r##"<svg viewBox="0 0 24 24" width="14" height="14" fill
 thread_local! {
     static CURRENT: RefCell<Option<String>> = const { RefCell::new(None) };
     static RENDER_TOKEN: Cell<u32> = const { Cell::new(0) };
-    static RING: RefCell<Option<(HtmlElement, i32)>> = const { RefCell::new(None) };
+    static RING: RefCell<Option<Ring>> = const { RefCell::new(None) };
+    static PROFILE_ASKED: RefCell<HashMap<String, f64>> = RefCell::new(HashMap::new());
 }
+
+struct Ring {
+    el: HtmlElement,
+    gid: String,
+    timer: i32,
+    /// Kartın KENDİ zili (başka bir zile dokunulmaz).
+    token: u32,
+}
+
+type Submit = Rc<dyn Fn(Vec<String>, String) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool>>>>;
 
 fn me() -> String {
     state::friend_id()
@@ -33,19 +44,58 @@ pub fn current() -> Option<String> {
     CURRENT.with(|c| c.borrow().clone())
 }
 
+/// Arkadaş olmayan üyenin çevrimiçi durumu grubun kalp atışlarından gelir.
+fn group_online(gid: &str, fid: &str) -> bool {
+    fid == me()
+        || G::online_of(gid).get(fid).is_some_and(|at| dom::now() - at < 45_000.0)
+        || state::with(|s| s.friends.get(fid).is_some_and(|f| f.online))
+}
+
+/// Üye profil kartı: arkadaş olmayan üye için ad grup kaydından gelir.
+fn show_member_card(gid: &str, fid: &str, anchor: Element) {
+    if fid == me() {
+        crate::shell::profile::show_self_card(Anchor::El(anchor));
+    } else if !fid.is_empty() {
+        let status = if group_online(gid, fid) { "online" } else { "" };
+        crate::shell::profile::show_member(fid, &G::display_name(gid, fid), status, Anchor::El(anchor));
+    }
+}
+
+/// Arkadaş olmayan üyelerin profili P2P istenir; en çok 5 dk'da bir.
+fn ask_profile(fid: &str) {
+    let now = dom::now();
+    let recent = PROFILE_ASKED.with(|p| {
+        let mut p = p.borrow_mut();
+        if now - p.get(fid).copied().unwrap_or(0.0) < 5.0 * 60_000.0 {
+            return true;
+        }
+        p.insert(fid.to_string(), now);
+        false
+    });
+    if !recent {
+        let fid = fid.to_string();
+        dom::set_timeout(200 + (js_sys::Math::random() * 800.0) as i32, move || crate::shell::profile::request(&fid, 0, false));
+    }
+}
+
 fn avatar_for(gid: &str, fid: &str, size: u32, with_status: bool) -> String {
     let is_me = fid == me();
-    let friend = state::with(|s| s.friends.get(fid).cloned());
-    let src = if is_me { state::with(|s| s.my_avatar.clone()) } else { friend.as_ref().and_then(|f| f.avatar.clone()) };
+    let prof = if is_me { Some(crate::shell::profile::mine()) } else { crate::shell::profile::profile_of(fid) }.unwrap_or_default();
+    // Arkadaş olmayan üye: avatar profil yanıtından gelir.
+    let src = if is_me {
+        state::with(|s| s.my_avatar.clone())
+    } else {
+        state::with(|s| s.friends.get(fid).and_then(|f| f.avatar.clone())).filter(|a| !a.is_empty()).or_else(|| Some(prof.avatar_url.clone()).filter(|a| !a.is_empty()))
+    };
     let name = G::display_name(gid, fid);
     let status = if !with_status {
         None
     } else if is_me {
         Some(crate::shell::status::effective())
     } else {
-        friend.as_ref().map(|_| crate::shell::status::status_of(fid))
+        let known = Some(fid).filter(|f| state::is_friend(f)).map(crate::shell::status::status_of).filter(|s| s != "offline");
+        Some(known.unwrap_or_else(|| if group_online(gid, fid) { "online" } else { "offline" }.to_string()))
     };
-    let prof = if is_me { Some(crate::shell::profile::mine()) } else { crate::shell::profile::profile_of(fid) }.unwrap_or_default();
     ui::avatar_html(&Avatar {
         src: src.as_deref(),
         name: &name,
@@ -93,35 +143,60 @@ fn render_call_area() {
     let Some(gid) = current() else { return };
     let Some(host) = dom::by_id("grp-call") else { return };
     let in_this = G::in_my_call(&gid);
-    match G::active_call(&gid).filter(|c| !c.participants.is_empty()) {
-        Some(call) => {
-            let mut people: Vec<(&String, &f64)> = call.participants.iter().collect();
-            people.sort_by(|a, b| a.1.total_cmp(b.1));
-            let shown: String = people.iter().take(3).map(|(fid, _)| avatar_for(&gid, fid, 20, false)).collect();
-            let more = if people.len() > 3 { format!(r#"<span class="grp-more">+{}</span>"#, people.len() - 3) } else { String::new() };
-            let btn = if in_this {
-                format!(r#"<button type="button" class="grp-call-btn is-leave" data-grp-call="leave">{}</button>"#, esc(&t("groups.leaveCall")))
-            } else {
-                format!(r#"<button type="button" class="grp-call-btn" data-grp-call="join">{}</button>"#, esc(&t("groups.join")))
-            };
-            host.set_inner_html(&format!(
-                r#"
+    let mine = if in_this { G::my_call(&gid) } else { None };
+    let live = G::active_call(&gid).filter(|c| !c.participants.is_empty());
+    // Odadayım ama henüz kimseye bağlanmadıysam işaret göndermiyorum.
+    let has_mine = mine.is_some();
+    let Some(call) = live.or_else(|| mine.map(|m| G::Call { participants: Default::default(), ..m })) else {
+        host.set_inner_html(&format!(
+            r#"
+        <div class="grp-call-start">
+          <button type="button" class="grp-call-btn grp-start-call" data-grp-call="meet" title="{}">{}<span>{}</span></button>
+          <button type="button" class="grp-call-btn is-ghost grp-ring-all" data-grp-call="ringall" title="{}">{}<span>{}</span></button>
+        </div>"#,
+            esc(&t("groups.meetNowTitle")),
+            ui::icon("video", 16),
+            esc(&t("groups.meetNow")),
+            esc(&t("groups.ringAllTitle")),
+            ui::icon("phone", 16),
+            esc(&t("groups.ringAll"))
+        ));
+        return;
+    };
+    let mut people: Vec<(&String, &f64)> = call.participants.iter().collect();
+    people.sort_by(|a, b| a.1.total_cmp(b.1));
+    let connecting = has_mine && !call.participants.contains_key(&me());
+    let members = G::get_entry(&gid).map_or(0, |g| g.members.len());
+    let shown: String = people.iter().take(3).map(|(fid, _)| avatar_for(&gid, fid, 20, false)).collect();
+    let more = if people.len() > 3 { format!(r#"<span class="grp-more">+{}</span>"#, people.len() - 3) } else { String::new() };
+    let actions = if in_this {
+        let note = if connecting { format!(r#"<span class="grp-call-note">{}</span>"#, esc(&t("call.connecting"))) } else { String::new() };
+        let again = if !connecting && people.len() < members {
+            format!(
+                r#"<button type="button" class="grp-call-btn is-ghost" data-grp-call="callring" title="{}">{}<span>{}</span></button>"#,
+                esc(&t("groups.ringMissingTitle")),
+                ui::icon("bell", 14),
+                esc(&t("groups.ringMissing"))
+            )
+        } else {
+            String::new()
+        };
+        format!(r#"{note}{again}<button type="button" class="grp-call-btn is-leave" data-grp-call="leave">{}</button>"#, esc(&t("groups.leaveCall")))
+    } else {
+        format!(r#"<button type="button" class="grp-call-btn" data-grp-call="join">{}</button>"#, esc(&t("groups.join")))
+    };
+    host.set_inner_html(&format!(
+        r#"
         <div class="grp-call-live" title="{}">
           <span class="grp-call-caller">{}</span>
           {}
           <span class="grp-call-people">{shown}{more}</span>
-          {btn}
+          {actions}
         </div>"#,
-                esc(&tv("groups.callBy", &[("name", &G::display_name(&gid, &call.started_by))])),
-                avatar_for(&gid, &call.started_by, 24, false),
-                ui::since_html(call.started_at, "grp-call-timer"),
-            ));
-        }
-        None => host.set_inner_html(&format!(
-            r#"<button type="button" class="vh-icon-btn grp-start-call" data-grp-call="start" title="{}">{PHONE_SVG}</button>"#,
-            esc(&t("groups.startCall"))
-        )),
-    }
+        esc(&tv("groups.callBy", &[("name", &G::display_name(&gid, &call.started_by))])),
+        avatar_for(&gid, &call.started_by, 24, false),
+        ui::since_html(call.started_at, "grp-call-timer"),
+    ));
 }
 
 fn system_line(gid: &str, e: &Value) -> String {
@@ -311,27 +386,62 @@ fn render_members() {
     dom::class_id("grp-members-toggle", "active", panel_open());
     let me = me();
     let owner = g.owner.clone();
-    let online_map = G::online_of(&gid);
+    let requested = crate::shell::friends::outgoing_ids();
     let mut members = g.members.clone();
     members.sort_by_key(|m| if m["fid"] == owner.as_str() { 0 } else { 1 });
+    let act = |attr: &str, fid: &str, icon: &str, label: &str, cls: &str| {
+        let l = esc(&t(label));
+        format!(r#"<button type="button" class="grp-m-act {cls}" {attr}="{}" title="{l}" aria-label="{l}">{}</button>"#, esc(fid), ui::icon(icon, 16))
+    };
     let rows: String = members
         .iter()
         .map(|m| {
             let fid = m["fid"].as_str().unwrap_or("");
-            let online = fid == me || online_map.get(fid).is_some_and(|at| dom::now() - at < 45_000.0) || state::with(|s| s.friends.get(fid).is_some_and(|f| f.online));
+            let is_me = fid == me;
+            let friend = state::is_friend(fid);
+            let blocked = !is_me && crate::friends::is_blocked(fid);
+            if !is_me && !friend {
+                ask_profile(fid);
+            }
+            let hint = if g.unconfirmed.iter().any(|u| u == fid) {
+                t("groups.inviteUnconfirmed")
+            } else if blocked {
+                t("friends.blockedTag")
+            } else if !is_me && !friend {
+                t("friends.notFriend")
+            } else {
+                String::new()
+            };
+            let mut acts = String::new();
+            if !is_me && !friend && !blocked {
+                if requested.iter().any(|r| r == fid) {
+                    acts += &format!(r#"<span class="grp-m-state" title="{}">{}</span>"#, esc(&t("friends.requestPending")), ui::icon("clock", 14));
+                } else {
+                    acts += &act("data-grp-addfriend", fid, "userPlus", "profile.addFriend", "");
+                }
+                acts += &act("data-grp-block", fid, "ban", "friends.block", "is-danger");
+            }
+            if owner == me && !is_me {
+                acts += &act("data-kick", fid, "userMinus", "groups.kick", "is-danger");
+            }
             let crown = if fid == owner { format!(r#"<span class="grp-owner" title="{}">{CROWN_SVG}</span>"#, esc(&t("groups.owner"))) } else { String::new() };
-            let kick = if owner == me && fid != me { format!(r#"<button type="button" class="grp-kick" data-kick="{}" title="{}">×</button>"#, esc(fid), esc(&t("groups.kick"))) } else { String::new() };
             format!(
                 r#"
-        <li class="grp-member {}" data-fid="{}">
+        <li class="grp-member {} {}" data-fid="{}">
+          <button type="button" class="grp-member-main" data-grp-profile="{}">
+            {}
+            <span class="grp-member-name"><span class="grp-member-line"><span class="grp-member-text">{}</span>{crown}</span>{}</span>
+          </button>
           {}
-          <span class="grp-member-name"><span class="grp-member-line">{}{crown}</span></span>
-          {kick}
         </li>"#,
-                if online { "" } else { "is-offline" },
+                if group_online(&gid, fid) { "" } else { "is-offline" },
+                if !is_me && !friend { "is-nonfriend" } else { "" },
+                esc(fid),
                 esc(fid),
                 avatar_for(&gid, fid, 32, true),
-                esc(&G::display_name(&gid, fid))
+                esc(&G::display_name(&gid, fid)),
+                if hint.is_empty() { String::new() } else { format!("<small>{}</small>", esc(&hint)) },
+                if acts.is_empty() { String::new() } else { format!(r#"<span class="grp-m-acts">{acts}</span>"#) }
             )
         })
         .collect();
@@ -347,16 +457,27 @@ fn render_members() {
             )
         })
         .collect();
-    let add = if g.members.len() < G::MAX_MEMBERS { format!(r#"<button type="button" class="grp-panel-btn" data-grp-add>{}</button>"#, esc(&t("groups.addMembers"))) } else { String::new() };
+    let full = G::seats_used(&gid) >= G::MAX_MEMBERS;
+    let cap = esc(&tv("groups.capReached", &[("max", &G::MAX_MEMBERS)]));
     panel.set_inner_html(&format!(
         r#"
       <div class="grp-panel">
         <div class="grp-panel-head">{}</div>
         <ul class="grp-member-list">{rows}{pending}</ul>
-        {add}
-        <button type="button" class="grp-panel-btn is-danger" data-grp-leave>{}</button>
+        <div class="grp-panel-actions">
+          <button type="button" class="grp-panel-btn is-pri" data-grp-add {}>{}<span>{}</span></button>
+          {}
+        </div>
+        <div class="grp-panel-danger">
+          <button type="button" class="grp-panel-btn is-danger" data-grp-leave>{}<span>{}</span></button>
+        </div>
       </div>"#,
         esc(&tv("groups.membersCount", &[("n", &g.members.len())])),
+        if full { format!(r#"disabled title="{cap}""#) } else { String::new() },
+        ui::icon("userPlus", 16),
+        esc(&t("groups.addMembers")),
+        if full { format!(r#"<p class="grp-panel-note">{cap}</p>"#) } else { String::new() },
+        ui::icon("logOut", 16),
         esc(&t("groups.leave"))
     ));
 }
@@ -384,10 +505,280 @@ pub fn show(gid: &str) {
     crate::shell::dm::render_list();
 }
 
-fn friend_rows(filter: impl Fn(&str, &crate::state::Friend) -> bool) -> Vec<(String, crate::state::Friend)> {
-    let mut v: Vec<(String, crate::state::Friend)> = state::with(|s| s.friends.iter().filter(|(k, f)| !f.name.is_empty() && !f.temporary && filter(k, f)).map(|(k, f)| (k.clone(), f.clone())).collect());
-    v.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+// ---------- kişi seçici (grup oluştur + gruba ekle) ----------
+
+struct Candidate {
+    fid: String,
+    name: String,
+    avatar: Option<String>,
+    status: String,
+}
+
+/// Engellenenler aday değildir; sessize alınmış arkadaşlar eklenebilir.
+fn friend_candidates(exclude: &HashSet<String>) -> Vec<Candidate> {
+    let friends: Vec<(String, crate::state::Friend)> =
+        state::with(|s| s.friends.iter().filter(|(k, f)| !f.name.is_empty() && !f.temporary && !exclude.contains(*k)).map(|(k, f)| (k.clone(), f.clone())).collect());
+    let mut v: Vec<Candidate> = friends
+        .into_iter()
+        .filter(|(fid, _)| !crate::friends::is_blocked(fid))
+        .map(|(fid, f)| Candidate { status: crate::shell::status::status_of(&fid), fid, name: f.name, avatar: f.avatar })
+        .collect();
+    v.sort_by_cached_key(|c| (c.status == "offline", c.name.to_lowercase()));
     v
+}
+
+fn has_real_friend(allow_blocked: bool) -> bool {
+    let ids: Vec<String> = state::with(|s| s.friends.iter().filter(|(_, f)| !f.name.is_empty() && !f.temporary).map(|(k, _)| k.clone()).collect());
+    ids.iter().any(|fid| allow_blocked || !crate::friends::is_blocked(fid))
+}
+
+struct Picker {
+    create: bool,
+    placement: &'static str,
+    candidates: Vec<Candidate>,
+    preselect: Vec<String>,
+    max: usize,
+    empty_key: &'static str,
+    /// `false`: işlem olmadı, pencere açık kalır.
+    submit: Submit,
+}
+
+fn focus_in(root: &HtmlElement, sels: &'static [&'static str]) {
+    let root = root.clone();
+    dom::set_timeout(30, move || {
+        if let Some(el) = sels.iter().find_map(|s| dom::qs_in(&root, s)) {
+            let _ = el.focus();
+        }
+    });
+}
+
+fn open_picker(anchor: Element, p: Picker) {
+    let title = esc(&t(if p.create { "groups.createTitle" } else { "groups.addTitle" }));
+    let head = format!(
+        r#"<div class="grp-pick-head"><div class="grp-pick-title">{title}</div><p class="grp-pick-help">{}</p></div>"#,
+        esc(&t(if p.create { "groups.createHelp" } else { "groups.addHelp" }))
+    );
+    let mode = if p.create { "create" } else { "add" };
+    let cap_reached = tv("groups.capReached", &[("max", &G::MAX_MEMBERS)]);
+    if p.candidates.is_empty() || p.max == 0 {
+        let full = p.max == 0 && !p.candidates.is_empty();
+        let go = if full {
+            String::new()
+        } else {
+            format!(r#"<button type="button" class="btn-sec grp-pick-goadd" data-pick="goadd">{}<span>{}</span></button>"#, ui::icon("userPlus", 16), esc(&t("groups.goAddFriend")))
+        };
+        let html = format!(
+            r#"<div class="grp-pick" data-mode="{mode}">{head}
+        <div class="grp-pick-empty">
+          <span class="grp-pick-empty-ico">{}</span>
+          <p>{}</p>
+          {go}
+        </div></div>"#,
+            ui::icon(if full { "users" } else { "userPlus" }, 28),
+            esc(&if full { cap_reached } else { t(p.empty_key) })
+        );
+        let pop = ui::popover(&html, Anchor::El(anchor), "grp-pick-pop", p.placement, None);
+        if let Some(b) = dom::qs_in(&pop, "[data-pick=\"goadd\"]") {
+            dom::on_el(&b, "click", |_| {
+                ui::close_popover();
+                crate::shell::core::set_view("friends", None);
+                crate::shell::friends::set_tab("add");
+            });
+        }
+        focus_in(&pop, &["[data-pick=\"goadd\"]"]);
+        return;
+    }
+    let rows: String = p
+        .candidates
+        .iter()
+        .map(|c| {
+            format!(
+                r#"
+          <label class="grp-pick-row" data-fid="{}" data-q="{}">
+            <input type="checkbox" class="grp-pick-cb" data-fid="{}" />
+            {}
+            <span class="grp-pick-copy"><span class="grp-pick-name">{}</span><small class="grp-pick-st s-{}">{}</small></span>
+            <span class="grp-pick-box" aria-hidden="true">{}</span>
+          </label>"#,
+                esc(&c.fid),
+                esc(&format!("{} {}", c.name, c.fid).to_lowercase()),
+                esc(&c.fid),
+                ui::avatar_html(&Avatar { src: c.avatar.as_deref(), name: &c.name, seed: Some(&c.fid), size: 32, status: Some(&c.status), ..Default::default() }),
+                esc(&c.name),
+                esc(&c.status),
+                esc(&ui::status_label(&c.status)),
+                ui::icon("check", 14)
+            )
+        })
+        .collect();
+    let find = esc(&t("groups.searchFriends"));
+    let search = if p.candidates.len() > 6 {
+        format!(r#"<label class="grp-pick-search">{}<input type="text" class="grp-pick-q" autocomplete="off" placeholder="{find}" aria-label="{find}" /></label>"#, ui::icon("search", 16))
+    } else {
+        String::new()
+    };
+    let name_label = esc(&t("groups.nameOptional"));
+    let name_input = if p.create { format!(r#"<input type="text" class="grp-pick-name-input" maxlength="60" placeholder="{name_label}" aria-label="{name_label}" />"#) } else { String::new() };
+    let html = format!(
+        r#"<div class="grp-pick" data-mode="{mode}">{head}
+      {search}
+      <div class="grp-pick-list" role="group" aria-label="{title}">
+        {rows}
+        <div class="grp-pick-nomatch hidden">{}</div>
+      </div>
+      {name_input}
+      <div class="grp-pick-cap" aria-live="polite"></div>
+      <div class="grp-pick-foot">
+        <span class="grp-pick-count" aria-live="polite"></span>
+        <button type="button" class="btn-pri grp-pick-go" disabled></button>
+      </div></div>"#,
+        esc(&t("groups.noMatch"))
+    );
+    let pop = ui::popover(&html, Anchor::El(anchor), "grp-pick-pop", p.placement, None);
+    let (max, create, total) = (p.max, p.create, p.candidates.len());
+    let chosen: Vec<String> = p.preselect.into_iter().filter(|fid| p.candidates.iter().any(|c| c.fid == *fid)).take(max).collect();
+    let selected = Rc::new(RefCell::new(chosen));
+    let busy = Rc::new(Cell::new(false));
+    let name_of = {
+        let pop = pop.clone();
+        move || dom::qs_in(&pop, ".grp-pick-name-input").map(|e| dom::el_value(&e).trim().to_string()).unwrap_or_default()
+    };
+    let sync = {
+        let (pop, selected, busy, name_of) = (pop.clone(), selected.clone(), busy.clone(), name_of.clone());
+        Rc::new(move || {
+            let sel = selected.borrow().clone();
+            let n = sel.len();
+            for cb in dom::qsa_in(&pop, ".grp-pick-cb") {
+                let cb: HtmlInputElement = cb.unchecked_into();
+                let on = dom::data(&cb, "fid").is_some_and(|f| sel.contains(&f));
+                cb.set_checked(on);
+                cb.set_disabled(!on && n >= max);
+                if let Some(row) = dom::closest_el(&cb, ".grp-pick-row") {
+                    dom::toggle_class(&row, "is-on", on);
+                    dom::toggle_class(&row, "is-locked", !on && n >= max);
+                }
+            }
+            if let Some(c) = dom::qs_in(&pop, ".grp-pick-count") {
+                dom::set_text(&c, &if n > 0 { tv("groups.pickedCount", &[("n", &n)]) } else { t("groups.pickedNone") });
+            }
+            if let Some(c) = dom::qs_in(&pop, ".grp-pick-cap") {
+                let left = max.saturating_sub(n);
+                let text = if left == 0 {
+                    tv("groups.capReached", &[("max", &G::MAX_MEMBERS)])
+                } else if max < total {
+                    tv("groups.capLeft", &[("n", &left), ("max", &G::MAX_MEMBERS)])
+                } else {
+                    String::new()
+                };
+                dom::set_text(&c, &text);
+                dom::toggle_class(&c, "is-full", left == 0);
+            }
+            if let Some(b) = dom::qs_in(&pop, ".grp-pick-go") {
+                crate::js::set(b.as_ref(), "disabled", busy.get() || n == 0);
+                let label = if busy.get() {
+                    t(if create { "groups.creating" } else { "groups.adding" })
+                } else if create {
+                    t(if n == 1 && name_of().is_empty() { "groups.createDm" } else { "groups.create" })
+                } else if n > 1 {
+                    tv("groups.addN", &[("n", &n)])
+                } else {
+                    t("groups.add")
+                };
+                dom::set_text(&b, &label);
+            }
+        })
+    };
+    let submit = {
+        let (selected, busy, sync, run) = (selected.clone(), busy.clone(), sync.clone(), p.submit);
+        Rc::new(move || {
+            let ids = selected.borrow().clone();
+            if ids.is_empty() || busy.replace(true) {
+                return;
+            }
+            sync();
+            let (busy, sync, job) = (busy.clone(), sync.clone(), run(ids, name_of()));
+            dom::spawn(async move {
+                if !job.await {
+                    busy.set(false);
+                    sync();
+                }
+            });
+        })
+    };
+    {
+        let (sel, sync) = (selected, sync.clone());
+        dom::on_el(&pop, "change", move |e| {
+            let Some(cb) = dom::closest(&e, ".grp-pick-cb").map(|c| c.unchecked_into::<HtmlInputElement>()) else { return };
+            let fid = dom::data(&cb, "fid").unwrap_or_default();
+            {
+                let mut s = sel.borrow_mut();
+                s.retain(|f| *f != fid);
+                if cb.checked() && s.len() < max {
+                    s.push(fid);
+                }
+            }
+            sync();
+        });
+    }
+    if let Some(q) = dom::qs_in(&pop, ".grp-pick-q") {
+        let pop = pop.clone();
+        dom::on_el(&q.clone(), "input", move |_| {
+            let v = dom::el_value(&q).trim().to_lowercase();
+            let mut shown = 0;
+            for row in dom::qsa_in(&pop, ".grp-pick-row") {
+                let hit = v.is_empty() || dom::data(&row, "q").is_some_and(|q| q.contains(&v));
+                dom::toggle_class(&row, "hidden", !hit);
+                shown += usize::from(hit);
+            }
+            if let Some(m) = dom::qs_in(&pop, ".grp-pick-nomatch") {
+                dom::toggle_class(&m, "hidden", shown > 0);
+            }
+        });
+    }
+    if let Some(i) = dom::qs_in(&pop, ".grp-pick-name-input") {
+        let sync = sync.clone();
+        dom::on_el(&i, "input", move |_| sync());
+    }
+    if let Some(go) = dom::qs_in(&pop, ".grp-pick-go") {
+        let submit = submit.clone();
+        dom::on_el(&go, "click", move |_| submit());
+    }
+    {
+        let p2 = pop.clone();
+        dom::on_el(&pop, "keydown", move |e| {
+            let key = dom::key_of(&e);
+            if key == "Enter" {
+                dom::prevent(&e);
+                submit();
+                return;
+            }
+            if key != "ArrowDown" && key != "ArrowUp" {
+                return;
+            }
+            let boxes = dom::qsa_in(&p2, ".grp-pick-row:not(.hidden) .grp-pick-cb");
+            if boxes.is_empty() {
+                return;
+            }
+            dom::prevent(&e);
+            let active = dom::active_element();
+            let at = boxes.iter().position(|b| active.as_ref().is_some_and(|a| a.is_same_node(Some(b))));
+            let next = match (key.as_str(), at) {
+                ("ArrowDown", None) => Some(0),
+                ("ArrowDown", Some(i)) => Some((i + 1).min(boxes.len() - 1)),
+                (_, None | Some(0)) => None,
+                (_, Some(i)) => Some(i - 1),
+            };
+            let target = match next {
+                Some(i) => boxes.get(i).cloned(),
+                None => dom::qs_in(&p2, ".grp-pick-q").or_else(|| boxes.first().cloned()),
+            };
+            if let Some(el) = target {
+                let _ = el.focus();
+            }
+        });
+    }
+    sync();
+    focus_in(&pop, &[".grp-pick-q", ".grp-pick-cb"]);
 }
 
 /// "New group" popover (one friend + no name = plain DM).
@@ -396,186 +787,122 @@ pub fn open_create(anchor: Element) {
 }
 
 pub fn open_create_with(anchor: Element, preselect: Vec<String>) {
-    let friends = friend_rows(|_, _| true);
-    let max = G::MAX_MEMBERS - 1;
-    let selected: std::rc::Rc<RefCell<HashSet<String>>> = std::rc::Rc::new(RefCell::new(preselect.into_iter().collect()));
-    let html = format!(
-        r#"<div class="grp-create">
-      <div class="grp-create-title">{}</div>
-      <div class="grp-create-count"></div>
-      <input type="text" class="grp-create-search" placeholder="{}" />
-      <div class="grp-create-list"></div>
-      <input type="text" class="grp-create-name-input" maxlength="60" placeholder="{}" />
-      <button type="button" class="btn-pri grp-create-go"></button></div>"#,
-        esc(&t("groups.selectFriends")),
-        esc(&t("groups.searchFriends")),
-        esc(&t("groups.nameOptional"))
-    );
-    let pop = ui::popover(&html, Anchor::El(anchor), "grp-create-pop", "bottom", None);
-    let render = {
-        let (pop, selected, friends) = (pop.clone(), selected.clone(), friends.clone());
-        std::rc::Rc::new(move || {
-            let q = dom::qs_in(&pop, ".grp-create-search").map(|e| dom::el_value(&e).to_lowercase()).unwrap_or_default();
-            let sel = selected.borrow();
-            let rows: String = friends
-                .iter()
-                .filter(|(fid, f)| q.is_empty() || f.name.to_lowercase().contains(&q) || fid.to_lowercase().contains(&q))
-                .map(|(fid, f)| {
-                    format!(
-                        r#"
-        <label class="grp-create-row">
-          {}
-          <span class="grp-create-name">{}</span>
-          <input type="checkbox" data-fid="{}" {} />
-        </label>"#,
-                        ui::avatar_html(&Avatar { src: f.avatar.as_deref(), name: &f.name, seed: Some(fid), size: 32, status: Some(&crate::shell::status::status_of(fid)), ..Default::default() }),
-                        esc(&f.name),
-                        esc(fid),
-                        if sel.contains(fid) { "checked" } else { "" }
-                    )
-                })
-                .collect();
-            if let Some(list) = dom::qs_in(&pop, ".grp-create-list") {
-                list.set_inner_html(if rows.is_empty() { "" } else { &rows });
-                if rows.is_empty() {
-                    list.set_inner_html(&format!(r#"<div class="grp-create-empty">{}</div>"#, esc(&t("groups.noFriends"))));
-                }
-            }
-            if let Some(c) = dom::qs_in(&pop, ".grp-create-count") {
-                dom::set_text(&c, &tv("groups.selectedCount", &[("n", &sel.len()), ("max", &max)]));
-            }
-            if let Some(b) = dom::qs_in(&pop, ".grp-create-go") {
-                crate::js::set(b.as_ref(), "disabled", sel.is_empty());
-                dom::set_text(&b, &t(if sel.len() == 1 { "groups.createDm" } else { "groups.create" }));
-            }
-        })
-    };
-    if let Some(s) = dom::qs_in(&pop, ".grp-create-search") {
-        let r = render.clone();
-        dom::on_el(&s, "input", move |_| r());
-    }
-    {
-        let (r, sel) = (render.clone(), selected.clone());
-        dom::on_el(&pop, "change", move |e| {
-            let Some(cb) = dom::closest(&e, "input[type=checkbox][data-fid]").map(|c| c.unchecked_into::<HtmlInputElement>()) else { return };
-            let fid = dom::data(&cb, "fid").unwrap_or_default();
-            if cb.checked() && sel.borrow().len() >= max {
-                cb.set_checked(false);
-                return;
-            }
-            if cb.checked() {
-                sel.borrow_mut().insert(fid);
-            } else {
-                sel.borrow_mut().remove(&fid);
-            }
-            r();
-        });
-    }
-    if let Some(go) = dom::qs_in(&pop, ".grp-create-go") {
-        let (pop2, sel, r) = (pop.clone(), selected.clone(), render.clone());
-        dom::on_el(&go, "click", move |_| {
-            let ids: Vec<String> = sel.borrow().iter().cloned().collect();
-            if ids.is_empty() {
-                return;
-            }
-            let name = dom::qs_in(&pop2, ".grp-create-name-input").map(|e| dom::el_value(&e)).unwrap_or_default();
-            if ids.len() == 1 && name.trim().is_empty() {
+    let submit: Submit = Rc::new(|ids, name| {
+        Box::pin(async move {
+            if ids.len() == 1 && name.is_empty() {
                 ui::close_popover();
                 crate::dm::open_dm(&ids[0]);
-                return;
+                return true;
             }
-            if let Some(b) = dom::qs_in(&pop2, ".grp-create-go") {
-                crate::js::set(b.as_ref(), "disabled", true);
-                dom::set_text(&b, &t("groups.creating"));
+            let Some((gid, pending)) = G::create_group(ids, &name).await else {
+                toast::danger(&t("groups.createFailed"));
+                return false;
+            };
+            ui::close_popover();
+            if !pending.is_empty() {
+                toast::info(&tv("groups.pendingInvites", &[("n", &pending.len())]));
             }
-            let r = r.clone();
-            dom::spawn(async move {
-                match G::create_group(ids, &name).await {
-                    Some((gid, pending)) => {
-                        ui::close_popover();
-                        if !pending.is_empty() {
-                            toast::info(&tv("groups.pendingInvites", &[("n", &pending.len())]));
-                        }
-                        crate::shell::core::set_view("group", Some(&gid));
-                    }
-                    None => {
-                        r();
-                        toast::danger(&t("groups.createFailed"));
-                    }
-                }
-            });
-        });
-    }
-    render();
-    let p3 = pop.clone();
-    dom::set_timeout(30, move || {
-        if let Some(s) = dom::qs_in(&p3, ".grp-create-search") {
-            let _ = s.focus();
-        }
+            crate::shell::core::set_view("group", Some(&gid));
+            true
+        })
     });
+    open_picker(
+        anchor,
+        Picker {
+            create: true,
+            placement: "bottom",
+            candidates: friend_candidates(&HashSet::new()),
+            preselect,
+            max: G::MAX_MEMBERS - 1,
+            empty_key: if has_real_friend(true) { "groups.emptyNoFriends" } else { "groups.noFriends" },
+            submit,
+        },
+    );
 }
 
-fn open_add_members(anchor: Element) {
+pub fn open_add_members(anchor: Element) {
     let Some(gid) = current() else { return };
     let Some(g) = G::get_entry(&gid) else { return };
     let mut in_group: HashSet<String> = g.members.iter().filter_map(|m| m["fid"].as_str().map(str::to_string)).collect();
     in_group.extend(G::pending_invites(&gid));
-    let friends = friend_rows(|fid, _| !in_group.contains(fid));
-    let rows: String = if friends.is_empty() {
-        format!(r#"<div class="grp-create-empty">{}</div>"#, esc(&t("groups.noMoreFriends")))
-    } else {
-        friends
-            .iter()
-            .map(|(fid, f)| {
-                format!(
-                    r#"<label class="grp-create-row">{}<span class="grp-create-name">{}</span><input type="checkbox" data-fid="{}" /></label>"#,
-                    ui::avatar_html(&Avatar { src: f.avatar.as_deref(), name: &f.name, seed: Some(fid), size: 32, ..Default::default() }),
-                    esc(&f.name),
-                    esc(fid)
-                )
-            })
-            .collect()
-    };
-    let html = format!(
-        r#"<div class="grp-create"><div class="grp-create-title">{}</div><div class="grp-create-list">{rows}</div><button type="button" class="btn-pri grp-create-go">{}</button></div>"#,
-        esc(&t("groups.addMembers")),
-        esc(&t("groups.add"))
-    );
-    let pop = ui::popover(&html, Anchor::El(anchor), "grp-create-pop", "left", None);
-    if let Some(go) = dom::qs_in(&pop, ".grp-create-go") {
-        let p2 = pop.clone();
-        dom::on_el(&go, "click", move |_| {
-            let ids: Vec<String> = dom::qsa_in(&p2, "input[type=checkbox]:checked").iter().filter_map(|c| dom::data(c, "fid")).collect();
+    let max = G::MAX_MEMBERS.saturating_sub(G::seats_used(&gid));
+    let submit: Submit = Rc::new(move |ids, _| {
+        let gid = gid.clone();
+        Box::pin(async move {
+            let (mut added, mut later) = (Vec::new(), Vec::new());
+            for fid in ids {
+                let res = G::invite(&gid, &fid).await;
+                let name = G::display_name(&gid, &fid);
+                let online = state::with(|s| s.friends.get(&fid).is_some_and(|f| f.online));
+                if res == "pending" || (res == "sent" && !online) {
+                    later.push(name);
+                } else if res == "sent" {
+                    added.push(name);
+                }
+            }
             ui::close_popover();
-            let gid = gid.clone();
-            dom::spawn(async move {
-                let mut pending = 0;
-                for fid in ids {
-                    if G::invite(&gid, &fid).await == "pending" {
-                        pending += 1;
-                    }
-                }
-                if pending > 0 {
-                    toast::info(&tv("groups.pendingInvites", &[("n", &pending)]));
-                }
+            if !added.is_empty() {
+                toast::ok(&tv("groups.addedToast", &[("names", &added.join(", "))]));
+            }
+            if !later.is_empty() {
+                toast::info(&tv("groups.addedPendingToast", &[("names", &later.join(", "))]));
+            }
+            if current().as_deref() == Some(gid.as_str()) {
                 render_members();
-            });
-        });
+            }
+            true
+        })
+    });
+    open_picker(
+        anchor,
+        Picker {
+            create: false,
+            placement: "left",
+            candidates: friend_candidates(&in_group),
+            preselect: Vec::new(),
+            max,
+            empty_key: if has_real_friend(false) { "groups.emptyAllIn" } else { "groups.emptyNoFriends" },
+            submit,
+        },
+    );
+}
+
+fn close_ring() {
+    if let Some(r) = RING.with(|r| r.borrow_mut().take()) {
+        dom::clear_timeout(r.timer);
+        r.el.remove();
+        crate::sounds::stop_ring_loop(Some(r.token));
     }
 }
 
-/// Incoming group call card (30 s, with ring tone).
-pub fn ring(gid: &str) {
+/// Bu grubun zil kartını kapatır (ör. hesabım öbür cihazda aramaya katıldı).
+pub fn dismiss_ring(gid: &str) {
+    if RING.with(|r| r.borrow().as_ref().is_some_and(|r| r.gid == gid)) {
+        close_ring();
+    }
+}
+
+/// Incoming group call card (30 s, with its own ring tone). `by`: "Herkesi
+/// çağır" diyen kişi (yoksa aramayı başlatan gösterilir).
+pub fn ring(gid: &str, by: Option<&str>) {
     let Some(call) = G::active_call(gid) else { return };
-    if crate::shell::status::is_dnd() {
+    if crate::shell::status::is_dnd() || G::my_call(gid).is_some() {
         return;
     }
-    if let Some((el, t)) = RING.with(|r| r.borrow_mut().take()) {
-        dom::clear_timeout(t);
-        el.remove();
+    // Engellenen kişinin araması çalmaz (başlıkta "Katıl" yine görünür).
+    if crate::friends::is_blocked(&call.started_by) || by.is_some_and(crate::friends::is_blocked) {
+        return;
     }
+    // Aynı grubun kartı zaten çalıyorsa yeniden başlatma.
+    if by.is_none() && RING.with(|r| r.borrow().as_ref().is_some_and(|r| r.gid == gid && r.el.is_connected())) {
+        return;
+    }
+    close_ring();
+    let who = by.unwrap_or(&call.started_by);
     let el = dom::create_with("div", "grp-ring", "");
     dom::set_attr(&el, "data-i18n-ignore", "");
+    dom::set_attr(&el, "data-gid", gid);
+    let (join, decline) = (esc(&t("groups.join")), esc(&t("groups.decline")));
     el.set_inner_html(&format!(
         r#"
       <div class="grp-ring-av">{}</div>
@@ -583,38 +910,41 @@ pub fn ring(gid: &str) {
         <strong>{}</strong>
         <span>{}</span>
       </div>
-      <button type="button" class="grp-ring-btn is-join" data-ring="join" title="{}">{PHONE_SVG}</button>
-      <button type="button" class="grp-ring-btn is-decline" data-ring="decline" title="{}">×</button>"#,
-        avatar_for(gid, &call.started_by, 48, false),
-        esc(&G::display_name(gid, &call.started_by)),
+      <button type="button" class="grp-ring-btn is-join" data-ring="join" title="{join}" aria-label="{join}">{}</button>
+      <button type="button" class="grp-ring-btn is-decline" data-ring="decline" title="{decline}" aria-label="{decline}">{}</button>"#,
+        avatar_for(gid, who, 48, false),
+        esc(&G::display_name(gid, who)),
         esc(&tv("groups.ringing", &[("group", &G::group_title(gid))])),
-        esc(&t("groups.join")),
-        esc(&t("groups.decline"))
+        ui::icon("phone", 20),
+        ui::icon("x", 20)
     ));
     let _ = dom::body().append_child(&el);
-    crate::sounds::start_ring_loop("ring", 30_000.0);
-    let e2 = el.clone();
+    let token = crate::sounds::start_ring_loop("ring", 30_000.0);
+    if !dom::document().has_focus().unwrap_or(true) {
+        crate::toast::notify(&G::display_name(gid, who), &tv("groups.ringing", &[("group", &G::group_title(gid))]));
+    }
+    let is_mine = move || RING.with(|r| r.borrow().as_ref().is_some_and(|r| r.token == token));
     let timer = dom::set_timeout(30_000, move || {
-        if RING.with(|r| r.borrow().as_ref().is_some_and(|(x, _)| *x == e2)) {
-            RING.with(|r| r.borrow_mut().take());
-            e2.remove();
-            crate::sounds::stop_ring_loop();
+        if is_mine() {
+            close_ring();
         }
     });
-    let (e3, gid) = (el.clone(), gid.to_string());
+    let g = gid.to_string();
     dom::on_el(&el, "click", move |e| {
         let Some(b) = dom::closest(&e, "[data-ring]") else { return };
-        dom::clear_timeout(timer);
-        e3.remove();
-        RING.with(|r| r.borrow_mut().take());
-        crate::sounds::stop_ring_loop();
+        if is_mine() {
+            close_ring();
+        }
         if dom::data(&b, "ring").as_deref() == Some("join") {
-            crate::shell::core::set_view("group", Some(&gid));
-            let g = gid.clone();
-            dom::spawn(async move { G::start_or_join_call(&g).await });
+            crate::shell::core::set_view("group", Some(&g));
+            let g = g.clone();
+            // Arama bu arada bittiyse sessiz başlar: kimse yeniden çaldırılmaz.
+            dom::spawn(async move {
+                G::start_or_join_call(&g, false).await;
+            });
         }
     });
-    RING.with(|r| *r.borrow_mut() = Some((el, timer)));
+    RING.with(|r| *r.borrow_mut() = Some(Ring { el, gid: gid.to_string(), timer, token }));
 }
 
 fn send() {
@@ -677,14 +1007,26 @@ pub fn bind() {
     if let Some(c) = dom::by_id("grp-call") {
         dom::on_el(&c, "click", |e| {
             let (Some(b), Some(gid)) = (dom::closest(&e, "[data-grp-call]"), current()) else { return };
-            if dom::data(&b, "grpCall").as_deref() == Some("leave") {
-                crate::sounds::stop_ring_loop();
-                G::leave_call(&gid);
-            } else {
-                if dom::data(&b, "grpCall").as_deref() == Some("start") {
-                    crate::sounds::start_ring_loop("ringback", 9000.0);
+            match dom::data(&b, "grpCall").unwrap_or_default().as_str() {
+                "leave" => {
+                    crate::sounds::stop_ring_loop(None);
+                    G::leave_call(&gid);
                 }
-                dom::spawn(async move { G::start_or_join_call(&gid).await });
+                "callring" => match G::ring_missing(&gid) {
+                    "sent" => toast::ok(&t("groups.ringSent")),
+                    "wait" => toast::info(&t("groups.ringWait")),
+                    _ => {}
+                },
+                act => {
+                    // "Herkesi ara": kısa süre çalma sesi; "Toplantı başlat" sessiz.
+                    let all = act == "ringall";
+                    if all {
+                        crate::sounds::start_ring_loop("ringback", 9000.0);
+                    }
+                    dom::spawn(async move {
+                        G::start_or_join_call(&gid, all).await;
+                    });
+                }
             }
         });
     }
@@ -712,17 +1054,34 @@ pub fn bind() {
             }
             if let Some(w) = dom::closest(&e, "[data-grp-profile]") {
                 let fid = dom::data(&w, "grpProfile").unwrap_or_default();
-                if fid == me() {
-                    crate::shell::profile::show_self_card(Anchor::El(w.into()));
-                } else if state::is_friend(&fid) {
-                    crate::shell::profile::show_friend(&fid, Anchor::El(w.into()));
-                }
+                show_member_card(&gid, &fid, w.into());
             }
         });
     }
     if let Some(p) = dom::by_id("grp-members-panel") {
         dom::on_el(&p, "click", |e| {
             let Some(gid) = current() else { return };
+            if let Some(b) = dom::closest(&e, "[data-grp-addfriend]") {
+                let fid = dom::data(&b, "grpAddfriend").unwrap_or_default();
+                crate::js::set(b.as_ref(), "disabled", true);
+                dom::spawn(async move {
+                    crate::presence::send_friend_request_to(&fid, false).await;
+                    render_members();
+                });
+                return;
+            }
+            if let Some(b) = dom::closest(&e, "[data-grp-block]") {
+                let fid = dom::data(&b, "grpBlock").unwrap_or_default();
+                dom::spawn(async move {
+                    crate::shell::friends::confirm_block(&fid, &G::display_name(&gid, &fid)).await;
+                    render_members();
+                });
+                return;
+            }
+            if let Some(w) = dom::closest(&e, "[data-grp-profile]") {
+                show_member_card(&gid, &dom::data(&w, "grpProfile").unwrap_or_default(), w.into());
+                return;
+            }
             if let Some(k) = dom::closest(&e, "[data-kick]") {
                 let fid = dom::data(&k, "kick").unwrap_or_default();
                 dom::spawn(async move {
@@ -782,6 +1141,20 @@ pub fn bind() {
     dom::on_el(dom::document().as_ref(), "ts:group-presence", move |e| {
         if crate::js::get_str(&detail(&e), "gid") == current() {
             render_members();
+        }
+    });
+    // Arkadaş olmayan üyenin profili geldi / engel listesi değişti.
+    dom::on_el(dom::document().as_ref(), "ts:profile", move |e| {
+        let (Some(fid), Some(g)) = (crate::js::get_str(&detail(&e), "fid"), current().and_then(|c| G::get_entry(&c))) else { return };
+        if g.members.iter().any(|m| m["fid"] == fid.as_str()) {
+            render_members();
+        }
+    });
+    dom::on_el(dom::document().as_ref(), "ts:blocklist", |_| render_members());
+    // Aramaya başka yoldan katılındıysa zil kartı çalmaya devam etmesin.
+    dom::on_el(dom::document().as_ref(), "ts:call", move |e| {
+        if crate::js::get_bool(&detail(&e), "active").unwrap_or(false) {
+            close_ring();
         }
     });
     dom::on_el(dom::window().as_ref(), "focus", |_| {

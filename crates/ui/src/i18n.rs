@@ -295,7 +295,23 @@ pub fn with<R>(f: impl FnOnce(&I18n) -> R) -> R {
 
 pub fn saved_language() -> String {
     let saved = storage::get(USER_LANGUAGE_KEY).unwrap_or_default();
-    with(|i| if i.supported.contains(&saved) { saved } else { "en".into() })
+    with(|i| if i.supported.contains(&saved) { saved } else { system_language(&i.supported) })
+}
+
+/// Kayıtlı tercih yoksa sistem dili: önce tam eşleşme (pt-BR), sonra ana dil
+/// (pt-PT → pt-BR, es-MX → es); desteklenmiyorsa İngilizce.
+fn system_language(supported: &[String]) -> String {
+    let nav: wasm_bindgen::JsValue = web_sys::window().map(|w| w.navigator().into()).unwrap_or(wasm_bindgen::JsValue::UNDEFINED);
+    let mut wanted: Vec<String> = crate::js::get_arr(&nav, "languages").iter().filter_map(|l| l.as_string()).collect();
+    if wanted.is_empty() {
+        wanted.extend(crate::js::get_str(&nav, "language"));
+    }
+    match_language(&wanted, supported).unwrap_or_else(|| "en".into())
+}
+
+fn match_language(wanted: &[String], supported: &[String]) -> Option<String> {
+    let base = |l: &str| l.split('-').next().unwrap_or("").to_lowercase();
+    wanted.iter().find_map(|tag| supported.iter().find(|l| l.eq_ignore_ascii_case(tag)).or_else(|| supported.iter().find(|l| base(l) == base(tag))).cloned())
 }
 
 /// The language in effect (an unsaved settings preview wins).
@@ -496,5 +512,11 @@ mod tests {
     fn whole_word() {
         assert_eq!(replace_whole_word("oy ver", "oy", "vote").as_deref(), Some("vote ver"));
         assert_eq!(replace_whole_word("oyuncu", "oy", "vote"), None);
+        let list = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let supported = list(&["en", "tr", "pt-BR", "zh-CN"]);
+        assert_eq!(match_language(&list(&["tr-TR"]), &supported).as_deref(), Some("tr"));
+        assert_eq!(match_language(&list(&["xx", "pt-PT"]), &supported).as_deref(), Some("pt-BR"));
+        assert_eq!(match_language(&list(&["pt-br"]), &supported).as_deref(), Some("pt-BR"));
+        assert_eq!(match_language(&list(&["xx"]), &supported), None);
     }
 }

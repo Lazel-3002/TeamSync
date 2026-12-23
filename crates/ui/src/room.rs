@@ -3,6 +3,7 @@
 
 use crate::dom;
 use crate::i18n::{t, tv};
+use crate::moderation;
 use crate::state;
 use crate::storage;
 use crate::toast::{self, Kind};
@@ -18,6 +19,53 @@ thread_local! {
     static ACTIVE: RefCell<Option<Rc<Operation>>> = const { RefCell::new(None) };
     static IPC_ATTACHED: Cell<bool> = const { Cell::new(false) };
     static UI_BOUND: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Oda başlığı: ad + (şifreli odada) kilit simgesi.
+pub fn set_room_name(name: &str) {
+    let locked = state::with_mut(|s| {
+        s.room_name = Some(name.to_string());
+        s.crypto_key.is_some()
+    });
+    let Some(title) = dom::by_id("room-title") else { return };
+    dom::set_text(&title, &format!("# {name}"));
+    if locked {
+        let label = t("room.encrypted");
+        let lock = dom::create_with("span", "room-title-lock", &crate::shell::ui::icon("lock", 14));
+        dom::set_attr(&lock, "aria-label", &label);
+        lock.set_title(&label);
+        let _ = title.append_child(&lock);
+    }
+}
+
+/// Aile dostu mod sonradan açılınca oda adı da sansürlenir.
+pub fn censor_room_title() {
+    if let Some(n) = state::with(|s| s.room_name.clone()).filter(|n| !n.is_empty()) {
+        set_room_name(&teamsync_core::filter::censor(&n));
+    }
+}
+
+/// Bekleyen katılma bitti: zaman aşımı kurulmaz, "Katıl" düğmesi açılır.
+pub fn clear_join_wait() {
+    let jt = state::with_mut(|s| {
+        s.is_joining = false;
+        std::mem::take(&mut s.join_timeout)
+    });
+    dom::clear_timeout(jt);
+    if let Some(b) = dom::by_id_as::<web_sys::HtmlButtonElement>("btn-join") {
+        b.set_text_content(Some(&t("common.join")));
+        b.set_disabled(false);
+    }
+}
+
+/// Süren bir katılmayı (15 sn'lik bekleme) bitirir: başka bir davet kabul
+/// edilince eskisinin zaman aşımı yeni odayı kapatmasın.
+pub fn cancel_pending_join() {
+    if let Some(op) = ACTIVE.with(|a| a.borrow().clone()).filter(|op| op.join) {
+        op.cancelled.set(true);
+        finish_operation(&op);
+    }
+    clear_join_wait();
 }
 
 pub fn begin_operation(join: bool, label: &str) -> Rc<Operation> {
@@ -36,17 +84,8 @@ pub fn begin_operation(join: bool, label: &str) -> Rc<Operation> {
                 return;
             }
             op2.cancelled.set(true);
-            let jt = state::with_mut(|s| {
-                s.is_joining = false;
-                std::mem::take(&mut s.join_timeout)
-            });
-            dom::clear_timeout(jt);
             finish_operation(&op2);
             disconnect_app();
-            if let Some(b) = dom::by_id_as::<web_sys::HtmlButtonElement>("btn-join") {
-                b.set_text_content(Some(&t("common.join")));
-                b.set_disabled(false);
-            }
             dom::hide_id("step-action");
             dom::show_id(if op2.join { "step-join" } else { "step-create" });
         });
@@ -70,13 +109,37 @@ pub fn finish_active_operation() {
     }
 }
 
-fn was_cancelled(op: &Option<Rc<Operation>>) -> bool {
-    match op {
-        Some(o) if o.cancelled.get() => {
-            disconnect_app();
-            true
+/// Bir oda açılışı: mikrofon beklerken (Bluetooth'ta birkaç saniye) odadan
+/// çıkılır ya da başka odaya geçilirse geç kalan devam buradan durur; eskiden
+/// kapanmış oda yeniden açılıyor, mikrofon açık kalıyordu.
+struct Start {
+    token: u32,
+    op: Option<Rc<Operation>>,
+}
+
+impl Start {
+    fn begin(op: Option<Rc<Operation>>) -> Start {
+        let token = state::with_mut(|s| {
+            s.room_start_token = s.room_start_token.wrapping_add(1);
+            s.room_start_token
+        });
+        Start { token, op }
+    }
+
+    /// Hâlâ geçerli olan açılış mı (yenisi başlamadı, odadan çıkılmadı)?
+    fn current(&self) -> bool {
+        state::with(|s| s.room_start_token) == self.token
+    }
+
+    fn aborted(&self) -> bool {
+        if !self.current() {
+            return true;
         }
-        _ => false,
+        if self.op.as_ref().is_some_and(|o| o.cancelled.get()) {
+            disconnect_app();
+            return true;
+        }
+        false
     }
 }
 
@@ -103,6 +166,7 @@ fn has_custom_turn() -> bool {
 /// Starts (or joins) a room. Also the entry point for friend-group calls,
 /// server voice channels and direct calls (the old `window.TSRoom.start`).
 pub async fn start_app(o: StartOptions, op: Option<Rc<Operation>>) -> bool {
+    let start = Start::begin(op.clone());
     let room_id = o.room_id.to_lowercase();
     let mut relay = o.relay;
     if relay && !has_custom_turn() {
@@ -121,54 +185,56 @@ pub async fn start_app(o: StartOptions, op: Option<Rc<Operation>>) -> bool {
     if o.sfw {
         toast::show(&t("toast.aiModelsLoading"), Kind::Info);
         crate::chat::load_ai_filter_async().await;
-        if was_cancelled(&op) {
+        if start.aborted() {
             return false;
         }
     }
     dom::hide_id("login");
     crate::bridge::set_voice_session(true);
     let founder = !o.joining;
-    let bans = if founder { crate::moderation::load_room_bans(&room_id) } else { Default::default() };
+    let bans = if founder { moderation::load_room_bans(&room_id) } else { Default::default() };
     state::with_mut(|s| {
         s.room = room_id.clone();
         s.password = o.password.clone();
         s.use_ai = storage::get(crate::settings::USER_NOISE_SUPPRESSION_KEY).as_deref() != Some("0");
-        s.ptt_mode = o.ptt;
-        s.is_room_founder = founder;
         s.friends_only_mode = false;
         s.moderators.clear();
         s.server_muted_ids.clear();
-        s.server_muted = false;
         s.banned_ids = bans;
-        s.founder_id = if founder { Some(s.my_id.clone()) } else { None };
         s.joined_at = dom::now();
     });
-    crate::users::update_founder_menu_visibility();
+    crate::mic::start_room(o.ptt);
+    moderation::begin_room(&room_id, founder);
 
-    let result: Result<(), String> = async {
+    // `Err(None)`: açılış yarıda kesildi, gösterilecek bir şey yok.
+    let result: Result<(), Option<String>> = async {
         let key = crate::crypto::setup_room_key(&o.password).await;
-        state::with_mut(|s| s.crypto_key = key);
-        if was_cancelled(&op) {
-            return Err(String::new());
+        if start.aborted() {
+            return Err(None);
         }
+        state::with_mut(|s| s.crypto_key = key);
         dom::spawn(crate::ice::detect_tunnel_interference());
         // TURN preparation runs in the background; it must not delay entering.
         dom::spawn(crate::ice::refresh_dynamic_turn());
         dom::spawn(crate::ice::resolve_turn_hosts_via_doh());
-        crate::audio::setup_local_audio(Default::default()).await;
-        if was_cancelled(&op) {
-            return Err(String::new());
+        let audio = crate::audio::try_setup_local_audio(crate::audio::SetupOptions { allow_silent: true, ..Default::default() }).await;
+        if start.aborted() {
+            return Err(None);
         }
-        if !UI_BOUND.with(|b| b.get()) {
+        audio.map_err(|e| Some(crate::js::js_err(e)))?;
+        // Bayrak beklemeden ÖNCE konur: aşağıda beklerken katılma iptal edilirse
+        // düğmeler ikinci kez bağlanıyor, her tıklama iki kez çalışıyordu.
+        if !UI_BOUND.with(|b| b.replace(true)) {
             crate::bind::bind_ui();
             crate::files::init_file_transfer();
-            crate::audio::setup_vu_meter();
             crate::audio::setup_device_list().await;
-            if was_cancelled(&op) {
-                return Err(String::new());
+            if start.aborted() {
+                return Err(None);
             }
-            UI_BOUND.with(|b| b.set(true));
         }
+        // Çıkışta ve Ayarlar'daki mikrofon testi kapanınca durur: ses kapısı ve
+        // "konuşuyor" göstergesi her odada yeniden başlatılır.
+        crate::audio::setup_vu_meter();
         if founder {
             dom::hide_id("login");
             dom::show_id("app");
@@ -177,17 +243,14 @@ pub async fn start_app(o: StartOptions, op: Option<Rc<Operation>>) -> bool {
             }
         }
         let sfw = state::with(|s| s.sfw_mode);
-        let shown = if sfw { teamsync_core::filter::censor(&o.server_name) } else { o.server_name.clone() };
-        let locked = state::with(|s| s.crypto_key.is_some());
-        state::with_mut(|s| s.room_name = Some(shown.clone()));
-        dom::set_text_id("room-title", &format!("# {shown}{}", if locked { " 🔒" } else { "" }));
+        set_room_name(&if sfw { teamsync_core::filter::censor(&o.server_name) } else { o.server_name.clone() });
         dom::set_text_id("display-server-id", &room_id);
-        let (name, avatar, my_id) = state::with(|s| (s.my_name.clone(), s.my_avatar.clone(), s.my_id.clone()));
+        let (name, avatar, my_id, mic, deaf) = state::with(|s| (s.my_name.clone(), s.my_avatar.clone(), s.my_id.clone(), s.mic_enabled, s.deafened));
         crate::users::add_user(crate::users::UserRow {
             id: "self".into(),
             name: format!("{name} ({})", t("common.you")),
-            mic: true,
-            deaf: false,
+            mic,
+            deaf,
             sharing: false,
             is_self: true,
             ip: String::new(),
@@ -203,11 +266,7 @@ pub async fn start_app(o: StartOptions, op: Option<Rc<Operation>>) -> bool {
                     id: v["id"].as_str().unwrap_or("").into(),
                     name: v["name"].as_str().unwrap_or("").into(),
                     ip: v["ip"].as_str().unwrap_or("").into(),
-                    avatar: None,
-                    is_founder: false,
-                    is_moderator: false,
-                    friend_id: None,
-                    joined_at: 0.0,
+                    ..Default::default()
                 };
                 dom::spawn(crate::rtc::handle_peer_discovered(d));
             });
@@ -225,8 +284,8 @@ pub async fn start_app(o: StartOptions, op: Option<Rc<Operation>>) -> bool {
     .await;
     match result {
         Ok(()) => true,
-        Err(e) if e.is_empty() => false,
-        Err(e) => {
+        Err(None) => false,
+        Err(Some(e)) => {
             if let Some(op) = &op {
                 finish_operation(op);
             }
@@ -280,9 +339,15 @@ async fn join_clicked() {
             return;
         }
         if peers == 0 {
+            // Birebir arama odasında (dc-) arayan vazgeçmiştir, "sunucu yok" yanıltır.
+            let text = if room_id.starts_with("dc-") {
+                t("call.ended")
+            } else {
+                "Böyle bir sunucu bulunamadı veya bağlantı zaman aşımına uğradı. Lütfen ID'yi kontrol edin.".to_string()
+            };
             finish_operation(&op);
             disconnect_app();
-            dom::set_text_id("error-text", "Böyle bir sunucu bulunamadı veya bağlantı zaman aşımına uğradı. Lütfen ID'yi kontrol edin.");
+            dom::set_text_id("error-text", &text);
             dom::show_id("error-modal");
         }
     });
@@ -291,11 +356,7 @@ async fn join_clicked() {
 
 async fn create_clicked() {
     dom::hide_id("error-modal");
-    let jt = state::with_mut(|s| {
-        s.is_joining = false;
-        std::mem::take(&mut s.join_timeout)
-    });
-    dom::clear_timeout(jt);
+    clear_join_wait();
     let name = {
         let n = dom::value("create-name").trim().to_string();
         if n.is_empty() {
@@ -372,14 +433,40 @@ pub fn bind() {
     });
 }
 
+/// Boş çıkan bir odanın ilk kişisi olunur (moderation.rs).
+pub fn claim_sole_founder() -> bool {
+    crate::moderation::claim_sole_founder()
+}
+
 /// Leaves the room and returns to the start screen.
 pub fn disconnect_app() {
+    // Eşler silinmeden önce: birebir aramada "kapattım", odada "çıkıyorum"
+    // (karşı taraf zaman aşımını beklemeden düşürür; eski sürümler yok sayar).
+    if in_room() {
+        crate::teams::direct_call::announce_end();
+        moderation::send_dc_only(&serde_json::json!({ "type": "peer_leave" }), None);
+    }
+    clear_join_wait();
+    // Süren oda açılışı ve mikrofon kurulumu geçersiz: getUserMedia sonradan
+    // sonuçlanınca açılan mikrofon kapatılmıyor, kayıt göstergesi yanık kalıyordu.
+    state::with_mut(|s| {
+        s.room_start_token = s.room_start_token.wrapping_add(1);
+        s.audio_setup_generation += 1;
+    });
+    // Kartlar aşağıda yalnızca gizleniyor; etkinliklerin sesi ve durumu burada kapanır.
     crate::activities::shared_browser::reset_state();
+    if state::with(|s| s.is_sharing || s.screen_stream.is_some()) {
+        crate::screen::stop_screen_share();
+    }
+    if state::with(|s| s.active_lobby_id.is_some()) {
+        crate::lobbies::leave_active_lobby();
+    }
+    crate::activities::reset_room();
     if state::with(|s| s.is_recording) {
         crate::screen::stop_recording();
     }
-    let (local, screen, processed) = state::with(|s| (s.local_stream.clone(), s.screen_stream.clone(), s.processed_stream.clone()));
-    for st in [local, screen, processed].into_iter().flatten() {
+    let (local, processed) = state::with_mut(|s| (s.local_stream.take(), s.processed_stream.take()));
+    for st in [local, processed].into_iter().flatten() {
         crate::audio::stop_stream(&st);
     }
     if let Some(tb) = dom::qs(".top-bar") {
@@ -387,15 +474,23 @@ pub fn disconnect_app() {
     }
     crate::audio::teardown_local_audio();
     crate::bridge::stop_discovery();
+    // Kendi çıkışımızda "X ayrıldı" bildirimleri ve kurucu seçimi çalışmasın.
+    state::with_mut(|s| s.leaving_room = true);
     for (id, _) in state::peers() {
         crate::rtc::remove_peer(&id);
     }
+    crate::rtc::reset_room();
+    crate::files::clear_buffers();
     state::with_mut(|s| {
+        s.leaving_room = false;
         s.peers.clear();
         s.speaking_peers.clear();
         s.room_presence_of.clear();
-        s.incoming_dm_files.clear();
-        s.room_files.clear();
+        s.lobbies.clear();
+        s.active_lobby_id = None;
+        s.is_lobby_host = false;
+        s.spectating = false;
+        s.shared_turn.clear(); // o odanın üyelerinin sunucuları
     });
     dom::set_html_id("users", "");
     dom::set_html_id("msgs", "");
@@ -418,19 +513,18 @@ pub fn disconnect_app() {
             let _ = grid.prepend_with_node_1(&empty);
         }
     }
-    if state::with(|s| s.ptt_mode) {
-        crate::bridge::unregister_ptt();
-    }
     crate::signaling::stop();
     state::with_mut(|s| {
         s.room.clear();
+        s.crypto_key = None;
         s.join_acceptance_room = None;
         s.moderators.clear();
         s.server_muted_ids.clear();
         s.banned_ids.clear();
-        s.server_muted = false;
-        s.founder_id = None;
+        s.audio_bitrate = 128; // kurucunun seçtiği kalite sonraki odaya taşınmasın
     });
+    crate::mic::end_room();
+    moderation::end_room();
     crate::bridge::set_voice_session(false);
     crate::friends::close_join_request_note();
     crate::friends::stop_join_request_timers();

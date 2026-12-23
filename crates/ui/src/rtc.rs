@@ -13,7 +13,7 @@ use crate::ice;
 use crate::js;
 use crate::state::{self, Channel, Peer, PeerRef};
 use crate::toast::{self, Kind};
-use crate::util::{is_valid_peer_id, safe_avatar_url};
+use crate::util::{is_valid_peer_id, safe_avatar_ref};
 use crate::volume::{self, display_name};
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -35,9 +35,20 @@ const JITTER_MIN_MS: f64 = 60.0;
 const JITTER_MAX_MS: f64 = 400.0;
 const JITTER_START_MS: f64 = 120.0;
 const JITTER_CONCEAL_LIMIT: f64 = 0.02;
+/// Ayrıldığını söyleyen kişinin yoldaki son mesajları onu geri getirmesin.
+const LEFT_GRACE_MS: f64 = 10_000.0;
+const SWEEP_MS: i32 = 5000;
+
+struct LeftPeer {
+    at: f64,
+    joined_at: f64,
+    session: Option<String>,
+}
 
 thread_local! {
     static FRIEND_CHECK_TIMERS: RefCell<HashMap<String, i32>> = RefCell::new(HashMap::new());
+    static LEFT: RefCell<HashMap<String, LeftPeer>> = RefCell::new(HashMap::new());
+    static LAST_WAKE: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
 }
 
 /// Iterates an RTCStatsReport.
@@ -54,15 +65,87 @@ fn num(v: &JsValue, k: &str) -> f64 {
     js::get_f64(v, k).unwrap_or(0.0)
 }
 
+#[derive(Clone, Default)]
 pub struct Discovered {
     pub id: String,
     pub name: String,
     pub ip: String,
     pub avatar: Option<String>,
     pub is_founder: bool,
-    pub is_moderator: bool,
     pub friend_id: Option<String>,
     pub joined_at: f64,
+    pub plat: Option<String>,
+    /// Kişi bir WebRTC sinyaliyle göründüyse o sinyal.
+    pub signal: Option<Value>,
+}
+
+fn same_js(a: &impl AsRef<JsValue>, b: &impl AsRef<JsValue>) -> bool {
+    a.as_ref() == b.as_ref()
+}
+
+/// `pc` bu kişinin güncel bağlantısı mı (yeniden kurulmuş olabilir)?
+fn is_current_pc(peer_id: &str, pc: &RtcPeerConnection) -> bool {
+    state::peer(peer_id).is_some_and(|p| p.borrow().pc.as_ref().is_some_and(|cur| same_js(cur, pc)))
+}
+
+pub fn dc_open(peer_id: &str) -> bool {
+    state::peer(peer_id).is_some_and(|p| p.borrow().dc.as_ref().is_some_and(|d| d.ready_state() == RtcDataChannelState::Open))
+}
+
+/// SDP'nin `o=` satırındaki oturum kimliği: bir bağlantının ömrü boyunca aynı
+/// kalır, değişmesi karşı tarafın bağlantıyı baştan kurduğunu gösterir.
+fn sdp_session(sdp: &str) -> Option<String> {
+    sdp.lines().find_map(|l| l.strip_prefix("o=")).and_then(|o| o.split_whitespace().nth(1)).map(str::to_string)
+}
+
+fn remote_session(pc: &RtcPeerConnection) -> Option<String> {
+    pc.remote_description().and_then(|d| sdp_session(&d.sdp()))
+}
+
+fn is_new_session(pc: &RtcPeerConnection, signal: &Value) -> bool {
+    if !matches!(signal["type"].as_str(), Some("offer" | "answer")) {
+        return false;
+    }
+    match (remote_session(pc), signal["sdp"]["sdp"].as_str().and_then(sdp_session)) {
+        (Some(cur), Some(new)) => cur != new,
+        _ => false,
+    }
+}
+
+/// Az önce ayrıldığını söyleyen kişinin geciken mesajı mı? Yeniden girdiyse
+/// giriş damgası daha yenidir ya da teklifi başka bir SDP oturumundandır.
+fn is_late_message(d: &Discovered) -> bool {
+    let now = dom::now();
+    LEFT.with(|l| {
+        let mut l = l.borrow_mut();
+        l.retain(|_, v| now - v.at < LEFT_GRACE_MS);
+        let Some(left) = l.get(&d.id) else { return false };
+        let new_offer = d.signal.as_ref().is_some_and(|s| s["type"] == "offer" && s["sdp"]["sdp"].as_str().and_then(sdp_session) != left.session);
+        let again = d.joined_at > left.joined_at || new_offer;
+        if again {
+            l.remove(&d.id);
+        }
+        !again
+    })
+}
+
+/// Veri kanalından gelen "çıkıyorum".
+pub fn on_peer_leave(peer_id: &str) {
+    let Some(p) = state::peer(peer_id) else { return };
+    let left = {
+        let p = p.borrow();
+        LeftPeer { at: dom::now(), joined_at: p.joined_at, session: p.pc.as_ref().and_then(remote_session) }
+    };
+    LEFT.with(|l| l.borrow_mut().insert(peer_id.to_string(), left));
+    remove_peer(peer_id);
+}
+
+/// Odadan çıkışta bu modülün oda belleği de silinir.
+pub fn reset_room() {
+    LEFT.with(|l| l.borrow_mut().clear());
+    for (_, t) in FRIEND_CHECK_TIMERS.with(|m| std::mem::take(&mut *m.borrow_mut())) {
+        dom::clear_timeout(t);
+    }
 }
 
 /// `friend_confirmed` arrived: stop the friends-only kick timer.
@@ -84,14 +167,20 @@ pub async fn handle_peer_discovered(mut d: Discovered) {
     if !is_valid_peer_id(&d.id) || d.id == state::my_id() {
         return;
     }
+    // Odadan çıktıktan sonra kuyrukta kalan ağ mesajı hayalet bağlantı açmasın.
+    let room = state::with(|s| s.room.clone());
+    if room.is_empty() || (!state::has_peer(&d.id) && is_late_message(&d)) {
+        return;
+    }
     d.name = d.name.chars().take(120).collect();
-    d.avatar = d.avatar.map(|a| safe_avatar_url(&a)).filter(|a| !a.is_empty());
+    d.avatar = d.avatar.map(|a| safe_avatar_ref(&a)).filter(|a| !a.is_empty());
     if d.friend_id.as_deref().is_some_and(|f| !is_valid_peer_id(f)) {
         d.friend_id = None;
     }
     // Permanently banned: never connect; the founder actively kicks.
-    if state::with(|s| s.banned_ids.contains(&d.id)) {
+    if crate::moderation::is_banned(&d.id, d.friend_id.as_deref()) {
         if state::with(|s| s.is_room_founder) {
+            crate::moderation::extend_ban(&d.id);
             broadcast(json!({ "type": "ban_peer", "targetId": d.id }));
         }
         if state::has_peer(&d.id) {
@@ -106,19 +195,38 @@ pub async fn handle_peer_discovered(mut d: Discovered) {
         if let Some(a) = d.avatar.take() {
             d.avatar = crate::chat::check_avatar(&a).await;
         }
+        if state::with(|s| s.room != room) {
+            return;
+        }
     }
     if let Some(existing) = state::peer(&d.id) {
+        // Çıkıp hemen geri girmiş (daha yeni giriş damgası) ve eski bağlantıdan
+        // ses seda yok: karşıda karşılığı kalmayan bağlantı baştan kurulur.
+        let gone = {
+            let p = existing.borrow();
+            p.joined_at > 0.0 && d.joined_at > p.joined_at && dom::now() - p.last_dc_at > 5000.0
+        };
+        if gone {
+            crate::log!("{} came back, rebuilding the connection", d.name);
+            rebuild_peer(&d.id, d.joined_at).await;
+        }
+        let Some(existing) = state::peer(&d.id) else { return };
+        let learned = d.friend_id.is_some() && existing.borrow().friend_id != d.friend_id;
+        if learned {
+            existing.borrow_mut().friend_id = d.friend_id.clone();
+            volume::apply_stored_person_prefs(&d.id);
+        }
         let renamed = {
             let mut p = existing.borrow_mut();
             p.last_seen = dom::now();
             if d.avatar.is_some() && p.avatar != d.avatar {
                 p.avatar = d.avatar.clone();
             }
-            if d.friend_id.is_some() {
-                p.friend_id = d.friend_id.clone();
-            }
             if d.joined_at > 0.0 {
                 p.joined_at = d.joined_at;
+            }
+            if d.plat.is_some() {
+                p.plat = d.plat.clone();
             }
             if p.name != d.name {
                 p.name = d.name.clone();
@@ -171,14 +279,11 @@ pub async fn handle_peer_discovered(mut d: Discovered) {
         FRIEND_CHECK_TIMERS.with(|m| m.borrow_mut().insert(id, tid));
     }
 
-    if d.is_founder && crate::signaling::accept_founder_claim(&d.id) {
-        state::with_mut(|s| s.founder_id = Some(d.id.clone()));
+    // Yetkililik kişinin kendi hello'sundan değil, kurucunun listesinden öğrenilir.
+    if d.is_founder && crate::moderation::accepts_hello(&d.id) {
+        crate::moderation::hear_hello(&d.id);
     }
-    if d.is_moderator {
-        state::with_mut(|s| {
-            s.moderators.insert(d.id.clone());
-        });
-    }
+    crate::moderation::on_peer_added();
     crate::users::add_user(crate::users::UserRow {
         id: d.id.clone(),
         name: d.name.clone(),
@@ -188,7 +293,7 @@ pub async fn handle_peer_discovered(mut d: Discovered) {
         is_self: false,
         ip: d.ip.clone(),
         avatar: d.avatar.clone(),
-        is_founder: d.is_founder,
+        is_founder: state::with(|s| s.founder_id.as_deref() == Some(d.id.as_str())),
     });
     crate::users::update_founder_menu_visibility();
     if state::with(|s| !s.lobbies.is_empty()) {
@@ -205,28 +310,55 @@ pub async fn handle_peer_discovered(mut d: Discovered) {
         let jt = state::with_mut(|s| std::mem::take(&mut s.join_timeout));
         dom::clear_timeout(jt);
         if let Some(b) = dom::by_id_as::<web_sys::HtmlButtonElement>("btn-join") {
-            b.set_text_content(Some("Katıl"));
+            b.set_text_content(Some(&t("common.join")));
             b.set_disabled(false);
         }
     }
-    let is_initiator = state::my_id() > d.id;
-    create_peer_connection(&d.id, &d.name, is_initiator, &d.ip, d.avatar.clone()).await;
-    if let Some(created) = state::peer(&d.id) {
-        let mut p = created.borrow_mut();
-        if d.friend_id.is_some() {
-            p.friend_id = d.friend_id.clone();
-        }
-        if d.joined_at > 0.0 {
-            p.joined_at = d.joined_at;
-        }
+    create_peer_connection(&d).await;
+    if d.friend_id.is_some() {
+        volume::apply_stored_person_prefs(&d.id);
     }
-    toast::show(&format!("{} {}", display_name(&d.id, &d.name), t("toast.peerFound")), Kind::Info);
+    if state::has_peer(&d.id) {
+        toast::show(&format!("{} {}", display_name(&d.id, &d.name), t("toast.peerFound")), Kind::Info);
+    }
+}
+
+/// Uyku/uyanma: bilgisayar uyurken zamanlayıcılar durur, uyanınca her eş "30
+/// saniyedir sessiz" görünüp HEPSİ düşürülüyordu. Eşlere toparlanma süresi
+/// tanınır, MQTT beklemeden yeniden bağlanır.
+pub fn recover_after_wake() {
+    let now = dom::now();
+    if now - LAST_WAKE.with(|l| l.replace(now)) < 10_000.0 {
+        return; // hem 'resume' olayı hem tarama yakalayabilir
+    }
+    crate::log!("woke up, recovering connections");
+    for (_, p) in state::peers() {
+        let mut p = p.borrow_mut();
+        p.last_seen = now;
+        p.last_restart_at = 0.0;
+        p.restart_backoff_step = 0;
+    }
+    if let Some(c) = crate::signaling::client() {
+        c.nudge();
+    }
+    crate::presence::nudge();
+    crate::moderation::on_wake();
 }
 
 /// Every 5 s: drop peers silent for 12 s (30 s if ICE still looks connected).
 pub fn start_peer_timeout_sweep() {
-    dom::set_interval(5000, || {
+    crate::bridge::listen("power-event", |v| {
+        if v.as_string().as_deref() == Some("resume") {
+            recover_after_wake();
+        }
+    });
+    let last = std::cell::Cell::new(dom::now());
+    dom::set_interval(SWEEP_MS, move || {
         let now = dom::now();
+        if now - last.replace(now) > 30_000.0 {
+            recover_after_wake();
+            return;
+        }
         for (id, p) in state::peers() {
             let (last, pc) = {
                 let p = p.borrow();
@@ -267,9 +399,11 @@ fn teardown_chain(ch: &mut state::AudioChain) {
     ch.raw = None;
 }
 
-pub fn remove_peer(peer_id: &str) {
-    let Some(pref) = state::peer(peer_id) else { return };
-    let name = {
+/// Bağlantıyı ve ona bağlı her şeyi kapatır (ses/görüntü, kartlar, denetim);
+/// kişinin satırı ve odadaki rolü kalır.
+fn release_peer(peer_id: &str) -> Option<PeerRef> {
+    let pref = state::peer(peer_id)?;
+    {
         let mut p = pref.borrow_mut();
         dom::clear_interval(p.conn_watchdog);
         dom::clear_interval(p.ping_interval);
@@ -296,18 +430,12 @@ pub fn remove_peer(peer_id: &str) {
         }
         p.screen_audio_transceiver = None;
         p.mic_transceiver = None;
-        p.name.clone()
-    };
+    }
     crate::speaking::release_node(peer_id);
     state::with_mut(|s| {
         s.peers.shift_remove(peer_id);
-        s.room_presence_of.remove(peer_id);
         s.speaking_peers.remove(peer_id);
     });
-    if let Some(el) = dom::qs(&format!("[data-uid=\"{peer_id}\"]")) {
-        el.remove();
-    }
-    crate::shell::tiles::remove(peer_id);
     crate::video::remove_video_card(peer_id, false);
     crate::video::remove_video_card(peer_id, true);
     if state::with(|s| s.active_control.as_deref() == Some(peer_id)) {
@@ -322,13 +450,57 @@ pub fn remove_peer(peer_id: &str) {
     if state::with(|s| s.incoming_control_offer.as_ref().is_some_and(|o| o.0 == peer_id)) {
         crate::control::close_ctrl_offer_note();
     }
-    toast::show(&format!("{} {}", display_name(peer_id, &name), t("toast.peerLeft")), Kind::Warn);
+    // Ayrılan kişinin bekleyen denetim isteği: kart açık kalıp "Kabul" denirse
+    // olmayan birine denetim veriliyordu.
+    crate::control::drop_request_of(peer_id);
+    Some(pref)
+}
+
+pub fn remove_peer(peer_id: &str) {
+    // Lakap kalıcı kimlikle bulunur: ad, kişi listeden silinmeden okunur.
+    let Some(shown) = state::peer(peer_id).map(|p| p.borrow().name.clone()).map(|n| display_name(peer_id, &n)) else { return };
+    release_peer(peer_id);
+    state::with_mut(|s| s.room_presence_of.remove(peer_id));
+    if let Some(el) = dom::qs(&format!("[data-uid=\"{peer_id}\"]")) {
+        el.remove();
+    }
+    crate::shell::tiles::remove(peer_id);
+    // Kendimiz çıkıyoruz: "ayrıldı" bildirimleri ve halef seçimi yok.
+    if state::with(|s| s.leaving_room) {
+        return;
+    }
+    toast::show(&format!("{shown} {}", t("toast.peerLeft")), Kind::Warn);
+    crate::files::drop_files_of(peer_id); // gönderen gitti, yarım dosya tamamlanamaz
     crate::users::update_empty_grid();
     crate::lobbies::on_peer_left(peer_id);
     crate::activities::on_peer_left(peer_id);
-    if state::with(|s| s.founder_id.as_deref() == Some(peer_id)) {
-        crate::moderation::handle_founder_left(peer_id);
+    crate::moderation::on_peer_removed(peer_id);
+}
+
+/// Karşı taraf bağlantıyı baştan kurdu (kısa kopma, çıkıp geri girme): bizdeki
+/// eski bağlantı sessizce atılır, kişi aynı bilgilerle yeniden bağlanır.
+/// `joined_at` 0 ise bir sonraki hello'dan öğrenilir.
+async fn rebuild_peer(peer_id: &str, joined_at: f64) {
+    let Some(pref) = release_peer(peer_id) else { return };
+    let (d, score) = {
+        let p = pref.borrow();
+        let d = Discovered {
+            id: peer_id.to_string(),
+            name: p.name.clone(),
+            ip: p.ip.clone(),
+            avatar: p.avatar.clone(),
+            friend_id: p.friend_id.clone(),
+            joined_at,
+            plat: p.plat.clone(),
+            ..Default::default()
+        };
+        (d, p.conn_score)
+    };
+    create_peer_connection(&d).await;
+    if let Some(p) = state::peer(peer_id) {
+        p.borrow_mut().conn_score = score;
     }
+    crate::users::update_user_ui(peer_id);
 }
 
 // --- bitrate / SDP --------------------------------------------------------
@@ -575,7 +747,7 @@ fn attach_peer_screen_audio(peer_id: &str, pref: &PeerRef, track: &web_sys::Medi
         if p.screen_chain.el.is_none() {
             p.screen_chain.el = Some(new_audio_el());
         }
-        p.screen_chain.raw = Some(stream.clone());
+        p.screen_chain.raw = Some(Clone::clone(&stream));
         p.screen_chain.el.clone().unwrap()
     };
     let ctx = state::with(|s| s.remote_audio_ctx.clone());
@@ -603,7 +775,7 @@ fn attach_peer_screen_audio(peer_id: &str, pref: &PeerRef, track: &web_sys::Medi
         el.set_src_object(Some(&stream));
     }
     volume::apply_peer_volume(peer_id, Some(Channel::Screen));
-    let _ = el.play();
+    dom::play(&el);
     crate::log!("Screen audio track received from {peer_id}");
 }
 
@@ -647,11 +819,8 @@ pub fn handle_signal(id: &str, ip: &str, signal: Value) {
                 id: id.clone(),
                 name: "Bilinmeyen Arkadaş".into(),
                 ip: ip.clone(),
-                avatar: None,
-                is_founder: false,
-                is_moderator: false,
-                friend_id: None,
-                joined_at: 0.0,
+                signal: Some(signal.clone()),
+                ..Default::default()
             })
             .await;
         }
@@ -666,13 +835,26 @@ pub fn handle_signal(id: &str, ip: &str, signal: Value) {
         }
         loop {
             let next = pref.borrow_mut().signal_queue.pop_front();
-            match next {
-                Some((ip, sig)) => process_signal(&id, &ip, sig).await,
-                None => {
-                    pref.borrow_mut().signal_busy = false;
-                    break;
+            let Some((ip, sig)) = next else {
+                pref.borrow_mut().signal_busy = false;
+                break;
+            };
+            let pc = pref.borrow().pc.clone();
+            if pc.is_some_and(|pc| is_current_pc(&id, &pc) && is_new_session(&pc, &sig)) {
+                crate::log!("{id} started a new connection, rebuilding ours");
+                let rest: Vec<_> = pref.borrow_mut().signal_queue.drain(..).collect();
+                rebuild_peer(&id, 0.0).await;
+                // Yeni teklif (ve adayları) yeni bağlantıda işlenir. Yanıt ise eski
+                // teklifimizeydi: atılır, rebuild_peer yeni teklif gönderdi.
+                if sig["type"] == "offer" {
+                    handle_signal(&id, &ip, sig);
+                    for (ip, s) in rest {
+                        handle_signal(&id, &ip, s);
+                    }
                 }
+                return;
             }
+            process_signal(&id, &ip, sig).await;
         }
     });
 }
@@ -1113,10 +1295,13 @@ fn watchdog_tick(peer_id: &str, pc: &RtcPeerConnection, wid: &Rc<std::cell::Cell
     attempt_ice_restart(peer_id);
 }
 
-pub async fn create_peer_connection(peer_id: &str, peer_name: &str, is_initiator: bool, peer_ip: &str, avatar: Option<String>) {
+/// Teklifi kimliği büyük olan taraf yollar.
+async fn create_peer_connection(d: &Discovered) {
+    let peer_id = d.id.as_str();
     if state::has_peer(peer_id) {
         return;
     }
+    let is_initiator = state::my_id().as_str() > peer_id;
     let Ok(pc) = RtcPeerConnection::new_with_configuration(&ice::rtc_configuration(ice::preferred_policy())) else {
         crate::error!("RTCPeerConnection could not be created");
         return;
@@ -1181,9 +1366,12 @@ pub async fn create_peer_connection(peer_id: &str, peer_name: &str, is_initiator
     // ICE state.
     {
         let id = peer_id.to_string();
-        let name = peer_name.to_string();
+        let name = d.name.clone();
         let pc2 = pc.clone();
         let cb = Closure::<dyn FnMut()>::new(move || {
+            if !is_current_pc(&id, &pc2) {
+                return; // yeniden kurulan bağlantının eskisi
+            }
             let st = pc2.ice_connection_state();
             crate::log!("ICE state [{name}]: {st:?}");
             match st {
@@ -1237,9 +1425,10 @@ pub async fn create_peer_connection(peer_id: &str, peer_name: &str, is_initiator
     };
     {
         let id = peer_id.to_string();
+        let pc2 = pc.clone();
         let cb = Closure::<dyn FnMut(web_sys::RtcDataChannelEvent)>::new(move |e: web_sys::RtcDataChannelEvent| {
             let ch = e.channel();
-            if ch.label() == "app" {
+            if ch.label() == "app" && is_current_pc(&id, &pc2) {
                 if let Some(p) = state::peer(&id) {
                     p.borrow_mut().dc = Some(ch.clone());
                 }
@@ -1258,9 +1447,12 @@ pub async fn create_peer_connection(peer_id: &str, peer_name: &str, is_initiator
     }
     let peer = Peer {
         id: peer_id.to_string(),
-        name: peer_name.to_string(),
-        avatar,
-        ip: peer_ip.to_string(),
+        name: d.name.clone(),
+        avatar: d.avatar.clone(),
+        ip: d.ip.clone(),
+        friend_id: d.friend_id.clone(),
+        joined_at: d.joined_at,
+        plat: d.plat.clone(),
         is_initiator,
         last_seen: dom::now(),
         mic: true,
@@ -1312,7 +1504,7 @@ fn on_track(peer_id: &str, e: &web_sys::RtcTrackEvent) {
         let ctx = state::with(|s| s.remote_audio_ctx.clone());
         let el = {
             let mut p = pref.borrow_mut();
-            p.mic_chain.raw = Some(stream.clone());
+            p.mic_chain.raw = Some(Clone::clone(&stream));
             match (p.mic_chain.gain.clone(), ctx) {
                 (Some(gain), Some(ctx)) if p.mic_chain.src.is_some() => {
                     if let Some(old) = p.mic_chain.src.take() {
@@ -1336,19 +1528,20 @@ fn on_track(peer_id: &str, e: &web_sys::RtcTrackEvent) {
         };
         volume::apply_peer_volume(peer_id, Some(Channel::Mic));
         if let Some(el) = el {
-            let _ = el.play();
+            dom::play(&el);
         }
+        crate::screen::recording_add_track(&track); // sonradan katılan da kayda girsin
         crate::speaking::setup(peer_id, &stream);
     } else if track.kind() == "video" {
         let stream = MediaStream::new_with_tracks(&js_sys::Array::of1(&track)).expect("stream");
         if let Some(v) = pref.borrow().video_el.clone() {
             v.set_src_object(Some(&stream));
-            let _ = v.play();
+            dom::play(&v);
         }
         if state::with(|s| s.active_control.as_deref() == Some(peer_id)) {
             if let Some(rv) = dom::by_id_as::<HtmlVideoElement>("remote-vid") {
                 rv.set_src_object(Some(&stream));
-                let _ = rv.play();
+                dom::play(&rv);
             }
         }
     }
@@ -1369,13 +1562,8 @@ pub fn setup_data_channel(peer_id: &str, dc: &RtcDataChannel) {
     }
     {
         let id = peer_id.to_string();
-        let cb = Closure::<dyn FnMut()>::new(move || {
-            crate::log!("data channel closed: {id}");
-            if let Some(p) = state::peer(&id) {
-                let iv = std::mem::take(&mut p.borrow_mut().ping_interval);
-                dom::clear_interval(iv);
-            }
-        });
+        let dc2 = dc.clone();
+        let cb = Closure::<dyn FnMut()>::new(move || on_dc_close(&id, &dc2));
         dc.set_onclose(Some(cb.as_ref().unchecked_ref()));
         cb.forget();
     }
@@ -1388,7 +1576,7 @@ pub fn setup_data_channel(peer_id: &str, dc: &RtcDataChannel) {
                     return;
                 }
                 if let Ok(msg) = serde_json::from_str::<Value>(&s) {
-                    crate::messages::handle_data_message(&id, msg);
+                    crate::messages::handle_data_message(&id, msg, crate::messages::Via::Dc);
                 }
             } else if let Ok(buf) = data.dyn_into::<js_sys::ArrayBuffer>() {
                 if buf.byte_length() as usize > CHUNK_SIZE + 160 {
@@ -1403,10 +1591,56 @@ pub fn setup_data_channel(peer_id: &str, dc: &RtcDataChannel) {
     }
 }
 
+async fn inbound_audio_packets(pc: &RtcPeerConnection) -> f64 {
+    let Ok(stats) = js::await_promise(pc.get_stats()).await else { return 0.0 };
+    let mut n = 0.0;
+    for_each_stat(&stats, |r| {
+        if js::get_str(r, "type").as_deref() == Some("inbound-rtp") && js::get_str(r, "kind").as_deref() == Some("audio") {
+            n += num(r, "packetsReceived");
+        }
+    });
+    n
+}
+
+/// Karşı taraf bağlantıyı kapattığında (çıkış, çökme, eski sürüm) veri kanalı
+/// hemen kapanır. Ses de gelmiyorsa kişi 12-30 sn'lik zaman aşımı beklenmeden
+/// düşürülür; odadaysa bir sonraki hello onu geri getirir.
+fn on_dc_close(peer_id: &str, dc: &RtcDataChannel) {
+    crate::log!("data channel closed: {peer_id}");
+    let Some(p) = state::peer(peer_id) else { return };
+    let pc = {
+        let mut p = p.borrow_mut();
+        // Eş bu arada yeniden bağlandıysa eski kanalın geç kalan kapanışı yeni
+        // bağlantının gecikme ölçümünü durdurmasın.
+        if p.dc.as_ref().is_some_and(|cur| !same_js(cur, dc)) {
+            return;
+        }
+        dom::clear_interval(std::mem::take(&mut p.ping_interval));
+        p.dc_open_at = 0.0;
+        p.pc.clone()
+    };
+    let Some(pc) = pc else { return };
+    let id = peer_id.to_string();
+    dom::spawn(async move {
+        dom::sleep(1500).await;
+        let before = inbound_audio_packets(&pc).await;
+        dom::sleep(500).await;
+        if is_current_pc(&id, &pc) && !dc_open(&id) && inbound_audio_packets(&pc).await <= before {
+            crate::log!("{id} closed the connection");
+            remove_peer(&id);
+        }
+    });
+}
+
 fn on_dc_open(peer_id: &str, dc: &RtcDataChannel) {
     crate::log!("data channel open: {peer_id}");
     let Some(pref) = state::peer(peer_id) else { return };
-    pref.borrow_mut().dc = Some(dc.clone());
+    {
+        let mut p = pref.borrow_mut();
+        p.dc = Some(dc.clone());
+        p.dc_open_at = dom::now();
+        p.last_dc_at = dom::now();
+    }
     let dc2 = dc.clone();
     let old = std::mem::take(&mut pref.borrow_mut().ping_interval);
     dom::clear_interval(old);
@@ -1418,7 +1652,10 @@ fn on_dc_open(peer_id: &str, dc: &RtcDataChannel) {
         state::with(|s| (s.mic_enabled, s.deafened, s.is_room_founder, s.is_sharing, s.screen_stream.clone(), s.lobbies.clone()));
     dc_send(dc, &json!({ "type": "state", "mic": mic, "deaf": deaf }));
     if founder {
-        dc_send(dc, &json!({ "type": "founder_settings_update" }));
+        // Önce iddia (alıcı kurucusunu buna göre kurar), sonra ayarların tamamı:
+        // geç katılan ileride kurucu olursa oda ayarları kaybolmasın.
+        crate::moderation::broadcast_founder_claim(Some(peer_id));
+        dc_send(dc, &crate::moderation::settings_update_msg());
     }
     if sharing {
         let audio = screen.is_some_and(|s| s.get_audio_tracks().length() > 0);
@@ -1468,7 +1705,10 @@ pub fn broadcast(mut msg: Value) {
 pub fn broadcast_to(peer_id: &str, mut msg: Value) {
     finalize_outgoing(&mut msg);
     let (room, my_id) = state::with(|s| (s.room.clone(), s.my_id.clone()));
-    if !room.is_empty() {
+    // Uzaktan kontrol paketleri (basılan tuşlar, fare) yalnızca eşin kendi
+    // şifreli kanalından gider; herkese açık sunuculara hiç yazılmaz.
+    let control = msg["type"].as_str().is_some_and(|t| t.starts_with("ctrl-"));
+    if !room.is_empty() && !control {
         crate::signaling::publish(
             &format!("teamsync/room/{room}/private/{peer_id}"),
             &json!({ "type": "room-private", "id": my_id, "target": peer_id, "payload": msg }),
@@ -1483,6 +1723,12 @@ pub fn broadcast_to(peer_id: &str, mut msg: Value) {
 mod tests {
     use super::*;
     const SDP: &str = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\nm=video 9 UDP 96\r\na=rtpmap:96 VP8/90000\r\nm=audio 9 UDP 111\r\na=rtpmap:111 opus/48000/2\r\n";
+
+    #[test]
+    fn session_id() {
+        assert_eq!(sdp_session("v=0\r\no=- 46117317 2 IN IP4 127.0.0.1\r\ns=-\r\n").as_deref(), Some("46117317"));
+        assert_eq!(sdp_session("v=0\r\n"), None);
+    }
 
     #[test]
     fn sdp_params() {

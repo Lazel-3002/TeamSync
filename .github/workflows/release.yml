@@ -10,9 +10,9 @@
 # below, never by hand.
 #
 # Assets:
-#   TeamSync-Setup-X.Y.Z.exe         the installer (the Rust updater picks the
+#   Kankord-Setup-X.Y.Z.exe         the installer (the Rust updater picks the
 #                                    "*setup*.exe" asset of the latest release)
-#   TeamSync-Setup-X.Y.Z.exe.sha256  checked by the Rust updater after download
+#   Kankord-Setup-X.Y.Z.exe.sha256  checked by the Rust updater after download
 #   latest.yml                       for Electron 1.x clients: their
 #                                    electron-updater reads it and installs this
 #                                    build (crates/app/windows/hooks.nsh removes
@@ -92,7 +92,7 @@ jobs:
           SRC=$(ls target/release/bundle/nsis/*-setup.exe | head -n 1)
           [ -f "$SRC" ] || { echo "installer not found"; exit 1; }
           mkdir -p release
-          NAME="TeamSync-Setup-$VERSION.exe"
+          NAME="Kankord-Setup-$VERSION.exe"
           cp "$SRC" "release/$NAME"
           sha256sum "release/$NAME" | cut -d' ' -f1 > "release/$NAME.sha256"
           SHA512=$(openssl dgst -sha512 -binary "release/$NAME" | base64 -w0)
@@ -111,6 +111,8 @@ jobs:
 
       # One `gh release create` with every asset: parallel uploads used to
       # open several releases on the same tag.
+      # --latest: phone releases (mobil-vX.Y.Z) live in the same repository, and
+      # both updaters look at the "latest" release only.
       - name: Publish one release
         if: steps.check.outputs.exists == 'false'
         shell: bash
@@ -118,9 +120,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION="${{ steps.check.outputs.version }}"
-          NAME="TeamSync-Setup-$VERSION.exe"
+          NAME="Kankord-Setup-$VERSION.exe"
           gh release create "v$VERSION" "release/$NAME" "release/$NAME.sha256" release/latest.yml \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$VERSION" --notes ""
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$VERSION PC" --notes "" --latest
 
       # A green workflow did not prove the download worked; check it.
       - name: Verify the download links
@@ -129,7 +131,7 @@ jobs:
         run: |
           VERSION="${{ steps.check.outputs.version }}"
           BASE="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION"
-          for f in "TeamSync-Setup-$VERSION.exe" "TeamSync-Setup-$VERSION.exe.sha256" "latest.yml"; do
+          for f in "Kankord-Setup-$VERSION.exe" "Kankord-Setup-$VERSION.exe.sha256" "latest.yml"; do
             for i in 1 2 3 4 5 6; do
               CODE=$(curl -s -o /dev/null -I -L -w '%{http_code}' "$BASE/$f")
               [ "$CODE" = "200" ] && break

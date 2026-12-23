@@ -320,6 +320,12 @@ fn handle_reset() {
     live_status("Çark hazır", false);
 }
 
+/// Lobiden/odadan çıkış: çark boş hâline döner.
+pub fn reset() {
+    handle_reset();
+    set_items(Vec::new(), false);
+}
+
 fn winner_from_rotation(rot: f64) -> Option<usize> {
     let n = items().len();
     if n == 0 {
@@ -363,7 +369,7 @@ fn handle_spin(p: &Value) {
     }
     cancel_spin();
     dom::class_id("wheel-winner-overlay", "hidden", true);
-    let duration = p["duration"].as_f64().filter(|d| *d > 0.0).unwrap_or(5200.0).max(80.0);
+    let duration = p["duration"].as_f64().filter(|d| *d > 0.0).unwrap_or(5200.0).clamp(80.0, 15_000.0);
     let spin_id = p["spinId"].as_str().map(str::to_string).unwrap_or_else(|| format!("legacy-{}", dom::now() as u64));
     W.with(|w| {
         let mut w = w.borrow_mut();
@@ -472,6 +478,7 @@ pub fn init() {
     dom::on_click("wheel-reset-btn", |_| {
         handle_reset();
         rtc::broadcast(json!({ "type": "wheel_reset" }));
+        crate::lobbies::mark_waiting();
     });
     dom::on_click("wheel-spin-btn", |_| request_spin());
     dom::on_click("wheel-spin-again", |_| {

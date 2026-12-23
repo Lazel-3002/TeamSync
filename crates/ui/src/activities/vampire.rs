@@ -4,6 +4,7 @@
 //! only on its operator's computer; the host forwards roles and private
 //! results to that operator (port of js/vampire-villager.js).
 
+use crate::shell::ui::{icon, icon_stroke};
 use crate::{dom, focus, rtc, state, storage, toast};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -201,6 +202,8 @@ struct Game {
     winner_id: Option<String>,
     winner_team: Option<String>,
     pending_hunter: Option<String>,
+    /// Avcı oylamayla sürüldü: atıştan sonra yeni gün değil gece gelir.
+    hunter_from_vote: bool,
     phase_ends_at: f64,
     vote_attempt: u32,
     vote_candidates: Option<Vec<String>>,
@@ -723,6 +726,10 @@ fn snapshot() -> Value {
 
 fn publish() {
     rtc::broadcast(snapshot());
+    // Oyun sürmüyorken lobi yeniden katılıma açık olsun.
+    if g(|x| x.phase == "over" || x.phase == "lobby") {
+        crate::lobbies::mark_waiting();
+    }
     let log = g(|x| x.log.clone());
     remember_public_log(&log);
     render();
@@ -923,7 +930,15 @@ fn reset_host_lobby() {
     let settings = g(|x| x.settings.clone());
     let lobby: Vec<Player> = lobby_players()
         .iter()
-        .map(|p| Player { id: p["id"].as_str().unwrap_or("").into(), name: p["name"].as_str().unwrap_or("").into(), alive: true, is_bot: p["isBot"].as_bool().unwrap_or(false), ..Default::default() })
+        .map(|p| {
+            let id = p["id"].as_str().unwrap_or("").to_string();
+            // Botun operatörü, modeli ve kişiliği yalnız oyunda duruyor; yeni
+            // lobide kaybolursa bot bir daha hiç oynamaz.
+            match player(&id).filter(|q| q.is_bot) {
+                Some(bot) => Player { alive: true, ..bot },
+                None => Player { id, name: p["name"].as_str().unwrap_or("").into(), alive: true, ..Default::default() },
+            }
+        })
         .collect();
     let players = if lobby.is_empty() { vec![Player { id: me(), name: state::my_name(), alive: true, ..Default::default() }] } else { lobby };
     g(|x| {
@@ -1045,10 +1060,37 @@ fn set_bot_field(id: &str, field: &str, value: &str) {
     publish();
 }
 
+/// Lobi kuruculuğu bize geçti. Gizli roller eski kurucuyla gitti: lobi baştan
+/// kurulur.
+pub fn take_host() {
+    if host() || active_lobby().is_none() {
+        return;
+    }
+    let was_started = g(|x| x.started);
+    mutate_lobby(|l| {
+        // Eski kurucunun botları sahipsiz kaldı.
+        if let Some(a) = l["players"].as_array_mut() {
+            a.retain(|p| !p["id"].as_str().is_some_and(is_bot_id));
+        }
+        l["status"] = json!("waiting");
+    });
+    crate::lobbies::sync_lobbies_list();
+    reset_host_lobby();
+    if was_started {
+        note(crate::i18n::t("vampire.hostLeft"));
+        publish();
+    }
+}
+
 /// A bot's operator left: the host takes the bot over so the game never stalls.
 pub fn on_peer_left(peer: &str) {
     if !host() || peer == me() {
         return;
+    }
+    // Son atışı beklenen avcı gitti: oyun onu sonsuza dek beklemesin.
+    if g(|x| x.phase == "hunter-shot" && x.pending_hunter.as_deref() == Some(peer)) {
+        note(crate::i18n::t("vampire.hunterLeft"));
+        end_hunter_phase(None);
     }
     let me = me();
     let moved: Vec<(String, String)> = g(|x| {
@@ -1366,7 +1408,9 @@ fn kill(id: &str, reason: &str) -> bool {
         return false;
     };
     note(format!("{name} {reason}."));
-    if role_of(id).as_deref() == Some("hunter") {
+    // Bağlantısı kopmuş bir avcının atışı beklenmez.
+    let reachable = is_bot_id(id) || id == me() || state::peer(id).is_some();
+    if reachable && role_of(id).as_deref() == Some("hunter") {
         clear_phase_timer();
         g(|x| {
             x.pending_hunter = Some(id.into());
@@ -1493,13 +1537,13 @@ fn resolve_night(force: bool) {
         direct_result(&a, &format!("Casus sonucu: {n} {}", if vs { "vampir tarafında." } else { "vampir tarafında değil." }), Some((t.clone(), if vs { 95.0 } else { -70.0 }, format!("{n} için casusluk sonucu: {}", if vs { "vampir" } else { "vampir değil" }))));
         reward_bot(&a, if vs { 10 } else { 4 }, if vs { "Casusluğun vampir tarafındaki birini buldu." } else { "Casusluğun yeni taraf bilgisi sağladı." });
     }
+    // Savaşçı avcıyı vursa da gece sürer: vampirlerin saldırısı kaybolmasın.
+    let mut hunter_died = false;
     if let Some((a, t)) = single("warrior") {
         g(|x| x.used_warrior = true);
         let hit = role_of(&t).as_deref() == Some("vampire");
         reward_bot(&a, if hit { 18 } else { -14 }, if hit { "Saldırın bir vampiri vurdu." } else { "Saldırın vampir olmayan bir oyuncuyu vurdu." });
-        if kill(&t, "Savaşçının saldırısıyla elendi") {
-            return publish();
-        }
+        hunter_died |= kill(&t, "Savaşçının saldırısıyla elendi");
     }
     let votes = g(|x| x.actions.vampire.clone());
     let mut totals: IndexMap<String, usize> = IndexMap::new();
@@ -1524,14 +1568,13 @@ fn resolve_night(force: bool) {
     }
     match &victim {
         Some(v) if Some(v) == protected.as_ref() => note("Gece sona erdi: Doktor bir kişinin ölümünü engelledi; bu gece kimse ölmedi.".into()),
-        Some(v) => {
-            if kill(v, "gece sona erdiğinde vampirlerin saldırısında öldü") {
-                return publish();
-            }
-        }
+        Some(v) => hunter_died |= kill(v, "gece sona erdiğinde vampirlerin saldırısında öldü"),
         None => note("Vampirler hedef belirlemedi; gece sessiz geçti.".into()),
     }
     g(|x| x.actions = Actions::default());
+    if hunter_died {
+        return publish();
+    }
     after_night();
 }
 
@@ -1540,16 +1583,41 @@ fn hunter_shot() {
         return;
     }
     let Some((a, t)) = single("hunter") else { return };
-    g(|x| {
-        x.pending_hunter = None;
-        x.actions = Actions::default();
-    });
     let hit = role_of(&t).as_deref() == Some("vampire");
     reward_bot(&a, if hit { 18 } else { -14 }, if hit { "Son atışın bir vampiri vurdu." } else { "Son atışın vampir olmayan bir oyuncuyu vurdu." });
-    if kill(&t, "Avcının son atışıyla elendi") {
+    end_hunter_phase(Some(&t));
+}
+
+/// Avcının atışı bitti (ya da avcı gitti): oylamada sürüldüyse gün biter,
+/// gece öldüyse gündüz başlar.
+fn end_hunter_phase(target: Option<&str>) {
+    let from_vote = g(|x| {
+        x.pending_hunter = None;
+        x.actions = Actions::default();
+        std::mem::take(&mut x.hunter_from_vote)
+    });
+    if target.is_some_and(|t| kill(t, "Avcının son atışıyla elendi")) {
+        g(|x| x.hunter_from_vote = from_vote);
         return publish();
     }
-    after_night();
+    if from_vote {
+        after_vote();
+    } else {
+        after_night();
+    }
+}
+
+fn after_vote() {
+    if winner() {
+        return publish();
+    }
+    g(|x| {
+        x.phase = "vote-result".into();
+        x.actions = Actions::default();
+        x.vote_candidates = None;
+    });
+    clear_phase_timer();
+    publish();
 }
 
 fn open_vote() {
@@ -1641,6 +1709,7 @@ fn resolve_vote() {
             x.winner_id = Some(ex.clone());
             x.winner_team = Some("executioner".into());
             x.phase = "over".into();
+            x.pending_hunter = None;
         });
         clear_phase_timer();
         note(format!("{} adlı Cellat gizli hedefini oylamayla sürdürdü ve tek başına kazandı!", pname(&ex)));
@@ -1648,18 +1717,14 @@ fn resolve_vote() {
         return publish();
     }
     if was_hunter {
+        g(|x| {
+            x.hunter_from_vote = true;
+            x.actions = Actions::default();
+            x.vote_candidates = None;
+        });
         return publish();
     }
-    if winner() {
-        return publish();
-    }
-    g(|x| {
-        x.phase = "vote-result".into();
-        x.actions = Actions::default();
-        x.vote_candidates = None;
-    });
-    clear_phase_timer();
-    publish();
+    after_vote();
 }
 
 fn continue_after_vote() {
@@ -1677,8 +1742,9 @@ fn continue_after_vote() {
     publish();
 }
 
+/// Oylamada tur sayısı da anahtarda: eşitlik turunda eski oy seçili görünmesin.
 fn selection_key(action: &str) -> String {
-    g(|x| format!("{}:{}:{action}", x.round, x.phase))
+    g(|x| format!("{}:{}:{action}:{}", x.round, x.phase, if action == "vote" { x.vote_attempt.max(1) } else { 0 }))
 }
 
 fn selected_target(action: &str) -> Option<String> {
@@ -1933,7 +1999,9 @@ fn pending_bot_work() -> Vec<(Player, String, String)> {
     }
     let me = me();
     let mut work = Vec::new();
-    for bot in g(|x| x.players.clone()).into_iter().filter(|p| p.is_bot && p.alive && p.operator_id == me) {
+    // Son atış hakkı ölü avcınındır: yaşayan aranırsa bot avcıda oyun donuyordu.
+    let shoots = |p: &Player| phase == "hunter-shot" && pending_hunter.as_deref() == Some(p.id.as_str());
+    for bot in g(|x| x.players.clone()).into_iter().filter(|p| p.is_bot && (p.alive || shoots(p)) && p.operator_id == me) {
         let role = bot_role_of(&bot.id).unwrap_or_default();
         let done = |a: &str| g(|x| x.actions.single.get(a).is_some_and(|(ac, _)| *ac == bot.id));
         let kind = match phase.as_str() {
@@ -2268,8 +2336,8 @@ fn bot_editor(bot: &Player) -> String {
     let badge = match status.as_ref().map(|s| s.0.as_str()) {
         None | Some("idle") => r#"<span class="vv-bot-status idle">Kontrol edilmedi</span>"#.to_string(),
         Some("checking") => r#"<span class="vv-bot-status checking">Kontrol ediliyor…</span>"#.to_string(),
-        Some("ok") => format!(r#"<span class="vv-bot-status ok">Bağlı ✓ {}</span>"#, esc(&status.as_ref().map(|s| s.1.clone()).unwrap_or_default())),
-        _ => format!(r#"<span class="vv-bot-status err">Bağlantı yok ✗ {}</span>"#, esc(&status.as_ref().map(|s| s.1.clone()).unwrap_or_default())),
+        Some("ok") => format!(r#"<span class="vv-bot-status ok">{} Bağlı {}</span>"#, icon_stroke("check", 12, 2.5), esc(&status.as_ref().map(|s| s.1.clone()).unwrap_or_default())),
+        _ => format!(r#"<span class="vv-bot-status err">Bağlantı yok {}</span>"#, esc(&status.as_ref().map(|s| s.1.clone()).unwrap_or_default())),
     };
     let id = esc(&bot.id);
     let model_field = if detected.is_empty() {
@@ -2502,7 +2570,7 @@ pub fn render() {
             let clickable = p.is_bot && (host || p.operator_id == me);
             let attr = if clickable { format!(r#" data-bot-pill="{}""#, esc(&p.id)) } else { String::new() };
             if p.is_bot {
-                return format!(r#"<span class="vv-player-pill vv-player-pill-bot{}"{attr}>🤖 {}</span>"#, if p.alive { "" } else { " is-dead" }, esc(&p.name));
+                return format!(r#"<span class="vv-player-pill vv-player-pill-bot{}"{attr}><span class="u-role-ico" title="Bot">{}</span> {}</span>"#, if p.alive { "" } else { " is-dead" }, icon("bot", 13), esc(&p.name));
             }
             format!(
                 r#"<span class="vv-player-pill{}"{attr}><span class="vv-player-avatar">{}</span><span class="vv-player-copy"><strong>{}{}</strong><small>{}</small></span></span>"#,
@@ -2636,7 +2704,9 @@ pub fn handle_message(msg: &Value, peer: &str) {
         // State, roles and private results come from the elected host only.
         "vv-state" => {
             let Some(h) = msg["host"].as_str() else { return };
-            if peer != h || host_id.as_ref().is_some_and(|x| x != peer) {
+            // Kuruculuk devredildiyse lobinin yeni kurucusu da geçerlidir.
+            let lobby_host = active_lobby().is_some_and(|l| l["hostId"].as_str() == Some(peer));
+            if peer != h || (!lobby_host && host_id.as_ref().is_some_and(|x| x != peer)) {
                 return;
             }
             let started = msg["started"].as_bool().unwrap_or(false);

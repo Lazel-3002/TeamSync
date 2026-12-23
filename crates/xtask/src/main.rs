@@ -24,6 +24,15 @@ fn root() -> PathBuf {
         .to_path_buf()
 }
 
+/// Where cargo puts its output (`target/web` always stays in the workspace:
+/// tauri.conf.json points to it).
+fn target_dir() -> PathBuf {
+    match std::env::var_os("CARGO_TARGET_DIR").filter(|d| !d.is_empty()) {
+        Some(d) => root().join(d),
+        None => root().join("target"),
+    }
+}
+
 fn cargo() -> Command {
     Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
 }
@@ -64,7 +73,7 @@ fn build_rnnoise(out: &Path) -> Result<()> {
         "build", "-p", "teamsync-rnnoise", "--target", "wasm32-unknown-unknown", "--release",
     ]);
     run(cmd)?;
-    let wasm = root.join("target/wasm32-unknown-unknown/release/teamsync_rnnoise.wasm");
+    let wasm = target_dir().join("wasm32-unknown-unknown/release/teamsync_rnnoise.wasm");
     let dir = out.join("rnnoise");
     std::fs::create_dir_all(&dir)?;
     std::fs::copy(&wasm, dir.join("teamsync_rnnoise.wasm"))?;
@@ -81,7 +90,7 @@ fn build_ui(out: &Path, release: bool) -> Result<()> {
     }
     run(cmd)?;
     let profile = if release { "release" } else { "debug" };
-    let wasm = root.join(format!("target/wasm32-unknown-unknown/{profile}/teamsync_ui.wasm"));
+    let wasm = target_dir().join(format!("wasm32-unknown-unknown/{profile}/teamsync_ui.wasm"));
     let pkg = out.join("pkg");
     std::fs::create_dir_all(&pkg)?;
     eprintln!("› wasm-bindgen {}", wasm.display());
@@ -117,8 +126,8 @@ fn build_native(release: bool) -> Result<()> {
 }
 
 fn exe_path(release: bool) -> PathBuf {
-    root().join(format!(
-        "target/{}/teamsync{}",
+    target_dir().join(format!(
+        "{}/teamsync{}",
         if release { "release" } else { "debug" },
         std::env::consts::EXE_SUFFIX
     ))
@@ -158,7 +167,7 @@ fn main() -> Result<()> {
             run(c)?;
             eprintln!(
                 "installer: {}",
-                root().join("target/release/bundle/nsis").display()
+                target_dir().join("release/bundle/nsis").display()
             );
         }
         "i18n-audit" => i18n::audit(&root(), &args)?,

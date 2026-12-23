@@ -1,6 +1,6 @@
 [package]
 name = "teamsync"
-description = "TeamSync desktop shell (replaces the Electron main process)"
+description = "Kankord desktop shell (replaces the Electron main process)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -2,7 +2,7 @@
 //! gate (port of renderer.js L14260-14775).
 //!
 //! Design (unchanged):
-//! 1. The gate is the only place app shortcuts run. M/D/C/S/R/F are always
+//! 1. The gate is the only place app shortcuts run. M/D/S/R/F are always
 //!    swallowed here (stopImmediatePropagation), so nothing else acts on them.
 //! 2. Safety exceptions: Ctrl+X ×2 kill switch (native), Escape (never
 //!    swallowed), push-to-talk (exempt from suppression, only rebindable).
@@ -16,7 +16,9 @@ use web_sys::{Event, HtmlElement, HtmlInputElement, KeyboardEvent};
 
 const ENABLED_KEY: &str = "teamsync_shortcuts_enabled";
 const BINDINGS_KEY: &str = "teamsync_shortcut_bindings";
-const LEGACY_CODES: &[&str] = &["KeyM", "KeyD", "KeyC", "KeyS", "KeyR", "KeyF"];
+const LEGACY_CODES: &[&str] = &["KeyM", "KeyD", "KeyS", "KeyR", "KeyF"];
+/// Uygulamada kamera yok: satır gizli, tuş serbest.
+const HIDDEN: &[&str] = &["camera"];
 const ACTIVITY_CARD_IDS: &[&str] = &["wb-card", "wt-card", "sb-card", "uno-card", "poll-card", "lvs-card", "wheel-card", "vampire-card", "namecity-card"];
 const MODIFIER_CODES: &[&str] = &["ControlLeft", "ControlRight", "AltLeft", "AltRight", "ShiftLeft", "ShiftRight", "MetaLeft", "MetaRight"];
 
@@ -36,7 +38,7 @@ fn shell_target(shell_id: &str, room_id: &str) {
 const DEFS: &[Def] = &[
     Def { id: "mic", name_key: "shortcut.mic", desc_key: "shortcut.micDesc", code: "KeyM", toggleable: true, run: Some(|| shell_target("up-mic", "mic")) },
     Def { id: "deafen", name_key: "shortcut.deafen", desc_key: "shortcut.deafenDesc", code: "KeyD", toggleable: true, run: Some(|| shell_target("up-deaf", "deaf")) },
-    Def { id: "camera", name_key: "shortcut.camera", desc_key: "shortcut.cameraDesc", code: "KeyC", toggleable: true, run: Some(|| dom::click_id("cam")) },
+    Def { id: "camera", name_key: "shortcut.camera", desc_key: "shortcut.cameraDesc", code: "KeyC", toggleable: true, run: None },
     Def {
         id: "share",
         name_key: "shortcut.share",
@@ -235,7 +237,7 @@ fn remote_control_engaged() -> bool {
     state::with(|s| s.active_control.is_some() || s.controlled_by.is_some())
 }
 
-fn is_typing_target(el: Option<web_sys::Element>) -> bool {
+pub fn is_typing_target(el: Option<web_sys::Element>) -> bool {
     let Some(el) = el else { return false };
     if matches!(el.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT" | "WEBVIEW" | "IFRAME") {
         return true;
@@ -304,11 +306,32 @@ fn gate_keydown(e: Event) {
     }
     let c = combo(&k);
     let m = DEFS.iter().find(|d| d.run.is_some() && binding(d.id).is_some_and(|b| matches(&b, &c)));
+    // Ctrl/Cmd+F aşağıda yutulurdu; ekrandaki arama burada açılır.
+    if m.is_none() && c.code == "KeyF" && c.ctrl && !c.alt && !c.shift {
+        e.stop_immediate_propagation();
+        if dom::by_id("file-preview-modal").is_some_and(|p| !dom::has_class(&p, "hidden")) {
+            if dom::by_id("fp-search").is_some_and(|s| !dom::has_class(&s, "hidden")) {
+                e.prevent_default();
+                if let Some(i) = dom::input("fp-search-input") {
+                    let _ = i.focus();
+                    i.select();
+                }
+            }
+        } else if crate::shell::core::current_view() == "dm" && !overlay_foreground() {
+            e.prevent_default();
+            crate::teams::shell_teams::open_find();
+        }
+        return;
+    }
     if m.is_none() && !LEGACY_CODES.contains(&k.code().as_str()) {
         return;
     }
     e.stop_immediate_propagation();
     let Some(d) = m else { return };
+    // Basılı tutulan tuş aç/kapat kısayolunu tekrar tekrar çevirmesin.
+    if k.repeat() {
+        return;
+    }
     if allowed(d.id, &e) {
         if let Some(run) = d.run {
             run();
@@ -320,13 +343,68 @@ pub fn ptt_accelerator() -> String {
     binding("ptt").and_then(|b| accelerator(&b)).unwrap_or_else(|| "Space".into())
 }
 
+/// The key by position, for the native hook.
+pub fn ptt_hook_binding() -> Option<Value> {
+    let b = binding("ptt").filter(|b| !b.code.is_empty())?;
+    Some(json!({ "code": b.code, "ctrl": b.ctrl, "alt": b.alt, "shift": b.shift }))
+}
+
 pub fn matches_ptt_release_key(e: &KeyboardEvent) -> bool {
     binding("ptt").is_some_and(|b| !b.code.is_empty() && e.code() == b.code)
 }
 
 fn apply_ptt_shortcut() {
-    if state::with(|s| s.ptt_mode) {
-        crate::bridge::register_ptt(&ptt_accelerator());
+    if state::with(|s| s.ptt_mode && !s.room.is_empty()) {
+        crate::bridge::register_ptt(&ptt_accelerator(), ptt_hook_binding().as_ref());
+    }
+}
+
+/// Ses sekmesindeki Bas-Konuş tuşu satırı ve açıklaması: Kısayollar sayfasıyla
+/// aynı kaydı kullanır, biri değişince ikisi de tazelenir.
+pub fn sync_ptt_key_ui() {
+    let Some(b) = binding("ptt") else { return };
+    let label = combo_label(&b);
+    let desc = crate::i18n::tv("settings.pttDesc", &[("key", &label)]);
+    dom::set_text_id("user-settings-ptt-desc", &desc);
+    dom::set_text_id("settings-ptt-desc", &desc);
+    let enabled = dom::checked("user-settings-ptt");
+    dom::class_id("user-ptt-key-row", "is-disabled", !enabled);
+    if let Some(btn) = dom::by_id_as::<web_sys::HtmlButtonElement>("user-ptt-key") {
+        if !is_rebinding(&btn) {
+            dom::set_text(&btn, &label);
+        }
+        btn.set_disabled(!enabled);
+        btn.set_title(&t("settings.shortcutRebind"));
+        dom::set_attr(&btn, "aria-label", &format!("{}: {label} — {}", t("settings.pttKey"), t("settings.shortcutRebind")));
+    }
+    if let Some(reset) = dom::by_id_as::<web_sys::HtmlButtonElement>("user-ptt-key-reset") {
+        let default = def("ptt").is_some_and(|d| b.code == d.code && !b.ctrl && !b.alt && !b.shift);
+        reset.set_disabled(!enabled || default);
+    }
+    if !enabled {
+        set_ptt_key_message("");
+    }
+}
+
+fn is_rebinding(button: &web_sys::Element) -> bool {
+    REBIND.with(|r| r.borrow().as_ref().is_some_and(|r| r.button.is_same_node(Some(button))))
+}
+
+fn set_ptt_key_message(text: &str) {
+    if let Some(msg) = dom::by_id("user-ptt-key-msg") {
+        dom::set_text(&msg, text);
+        dom::toggle_class(&msg, "hidden", text.is_empty());
+        dom::set_attr(&msg, "data-tone", "warn");
+    }
+}
+
+/// Kısayol kaydı değişti: iki ekran da aynı anda güncellenir.
+fn bindings_changed(id: &str) {
+    render_settings();
+    sync_ptt_key_ui();
+    if id == "ptt" {
+        set_ptt_key_message("");
+        apply_ptt_shortcut();
     }
 }
 
@@ -347,17 +425,13 @@ fn reset_one(id: &str) {
     let mut m = read_bindings();
     m.remove(id);
     write_bindings(&m);
-    render_settings();
-    if id == "ptt" {
-        apply_ptt_shortcut();
-    }
+    bindings_changed(id);
 }
 
 fn reset_all() {
     storage::remove(BINDINGS_KEY);
     storage::remove(ENABLED_KEY);
-    render_settings();
-    apply_ptt_shortcut();
+    bindings_changed("ptt");
     toast::ok(&t("settings.shortcutUpdated"));
 }
 
@@ -388,9 +462,13 @@ fn on_rebind_key(e: Event) {
         cancel_rebind();
         return;
     }
-    if let Some(clash) = DEFS.iter().find(|d| d.id != id && binding(d.id).is_some_and(|b| matches(&b, &c))) {
+    if let Some(clash) = DEFS.iter().find(|d| d.id != id && !HIDDEN.contains(&d.id) && binding(d.id).is_some_and(|b| matches(&b, &c))) {
         cancel_rebind();
-        toast::warn(&format!("{}: {}", t("settings.shortcutConflict"), t(clash.name_key)));
+        let message = format!("{}: {}", t("settings.shortcutConflict"), t(clash.name_key));
+        if id == "ptt" {
+            set_ptt_key_message(&message);
+        }
+        toast::warn(&message);
         return;
     }
     let mut m = read_bindings();
@@ -404,10 +482,7 @@ fn on_rebind_key(e: Event) {
     entry["shift"] = json!(c.shift);
     write_bindings(&m);
     cancel_rebind();
-    render_settings();
-    if id == "ptt" {
-        apply_ptt_shortcut();
-    }
+    bindings_changed(id);
     toast::ok(&t("settings.shortcutUpdated"));
 }
 
@@ -432,6 +507,9 @@ pub fn render_settings() {
         let Some(b) = binding(d.id) else { continue };
         let row = dom::create_with("div", "shortcut-row", "");
         dom::set_attr(&row, "data-shortcut-id", d.id);
+        if HIDDEN.contains(&d.id) {
+            dom::set_display(&row, "none");
+        }
         let info = dom::create_with("div", "shortcut-info", "");
         let name = dom::create("strong");
         dom::set_text(&name, &t(d.name_key));
@@ -502,7 +580,24 @@ pub fn init() {
     if let Some(p) = dom::qs("[data-settings-panel=\"shortcuts\"]") {
         dom::on_el(&p, "click", |_| render_settings());
     }
+    dom::on_click("user-ptt-key", |_| {
+        if let Some(b) = dom::by_id("user-ptt-key") {
+            set_ptt_key_message("");
+            begin_rebind("ptt", b);
+        }
+    });
+    dom::on_click("user-ptt-key-reset", |_| reset_one("ptt"));
+    dom::on_id("user-settings-ptt", "change", |_| {
+        if dom::by_id("user-ptt-key").is_some_and(|b| is_rebinding(&b)) {
+            cancel_rebind();
+        }
+        sync_ptt_key_ui();
+    });
+    if let Some(p) = dom::qs("[data-settings-panel=\"voice\"]") {
+        dom::on_el(&p, "click", |_| sync_ptt_key_ui());
+    }
     render_settings();
+    sync_ptt_key_ui();
     update_paused_badge();
     dom::set_interval(700, update_paused_badge);
 }

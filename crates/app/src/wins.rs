@@ -40,6 +40,7 @@ fn configure_webview(win: &WebviewWindow, grant_media: bool, app_region: bool, y
 fn base_builder<'a>(app: &'a AppHandle, label: &'a str, url: &str) -> WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
     let st = app.state::<AppState>();
     WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into()))
+        .title("Kankord")
         .additional_browser_args(&st.browser_args)
         .data_directory(paths::get().webview_data())
         .disable_drag_drop_handler()
@@ -55,7 +56,7 @@ pub fn create_main(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let bg = settings::window_bg();
     let handle = app.clone();
     let win = base_builder(app, MAIN, "index.html")
-        .title("TeamSync - P2P")
+        .title("Kankord - P2P")
         .inner_size(1280.0, 820.0)
         .min_inner_size(850.0, 600.0)
         .decorations(false)
@@ -86,9 +87,9 @@ pub fn create_main(app: &AppHandle) -> tauri::Result<WebviewWindow> {
                 if !st.hide_notified.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     let lang = st.language();
                     let (t, b) = if lang == "tr" {
-                        ("TeamSync Arka Planda", "Uygulama tamamen kapatılmadı. Sağ alt köşedeki simgeye sağ tıklayarak çıkış yapabilirsiniz.")
+                        ("Kankord Arka Planda", "Uygulama tamamen kapatılmadı. Sağ alt köşedeki simgeye sağ tıklayarak çıkış yapabilirsiniz.")
                     } else {
-                        ("TeamSync is running in the background", "The app was not fully closed. Right-click the tray icon to quit completely.")
+                        ("Kankord is running in the background", "The app was not fully closed. Right-click the tray icon to quit completely.")
                     };
                     crate::notify::show(&app2, t, b);
                 }

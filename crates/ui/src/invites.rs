@@ -1,6 +1,7 @@
 //! Incoming room invites: a bottom-right card (one at a time, 15 s).
 
 use crate::dom;
+use crate::i18n::t;
 use crate::state;
 use crate::util::escape_html;
 use std::cell::RefCell;
@@ -36,10 +37,12 @@ pub fn show_server_invite_notification(inv: Invite) {
     }
     let toast = dom::create("div");
     toast.set_class_name("toast toast-info invite-toast");
+    let name = if inv.name.is_empty() { t("invite.someone") } else { inv.name.clone() };
     toast.set_inner_html(&format!(
-        r#"<div class="invite-toast-text"><b>{}</b> seni sunucusuna davet ediyor.</div>
-<div class="invite-toast-actions"><button class="btn-sec btn-sm invite-toast-deny">Reddet</button><button class="btn-pri btn-sm invite-toast-accept">Katıl</button></div>"#,
-        escape_html(if inv.name.is_empty() { "Arkadaşın" } else { &inv.name })
+        r#"<div class="invite-toast-text">{}</div>
+<div class="invite-toast-actions"><button class="btn-sec btn-sm invite-toast-deny">Reddet</button><button class="btn-pri btn-sm invite-toast-accept">{}</button></div>"#,
+        escape_html(&t("invite.text")).replace("{name}", &format!("<b>{}</b>", escape_html(&name))),
+        escape_html(&t("common.join"))
     ));
     let _ = container.append_child(&toast);
     let t2 = toast.clone();
@@ -72,5 +75,10 @@ pub fn accept(room_id: &str, password: &str) {
     }
     dom::set_value("join-id", room_id);
     dom::set_value("join-password", password);
+    // Başka bir katılma hâlâ bekliyorsa düğme kilitlidir: tıklama boşa gider,
+    // kabul edilen arama açılmazdı.
+    if dom::by_id_as::<web_sys::HtmlButtonElement>("btn-join").is_some_and(|b| b.disabled()) {
+        crate::room::cancel_pending_join();
+    }
     dom::click_id("btn-join");
 }

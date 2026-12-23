@@ -397,7 +397,7 @@ pub fn filter_activity_cards(query: &str) {
     }
     dom::toggle_class(&picker, "activity-picker-searching", !q.is_empty());
     if let Some(c) = dom::qs_in(&picker, ".activity-section-hint") {
-        dom::set_text(&c, &format!("{visible} etkinlik"));
+        dom::set_text(&c, &crate::i18n::tv("activity.count", &[("n", &visible)]));
     }
     dom::class_id("activity-empty", "hidden", visible != 0);
 }

@@ -1,10 +1,10 @@
 //! `teamsync://invite/CODE` links (server invites).
 //!
-//! The app allows several instances, so a link clicked in a browser starts a
-//! new process: that process forwards the link over a named pipe to the
-//! running instance and exits; with no running instance it opens the link
-//! itself. Registration is per-user (HKCU), as Electron's
-//! `setAsDefaultProtocolClient` did.
+//! A link clicked in a browser starts a new process: that process forwards the
+//! link over a named pipe to the running instance and exits (instance.rs);
+//! with no running instance it opens the link itself. The same pipe carries
+//! "show" for a plain second start. Registration is per-user (HKCU), as
+//! Electron's `setAsDefaultProtocolClient` did.
 
 pub const PROTOCOL: &str = "teamsync";
 
@@ -39,75 +39,90 @@ pub fn from_args<I: IntoIterator<Item = String>>(args: I) -> Option<String> {
         .and_then(|a| normalize(&a))
 }
 
-fn pipe_name() -> String {
+/// The pipe of 1.x for the real profile; test profiles get their own.
+pub fn pipe_name(base: &std::path::Path, isolated: bool) -> String {
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
     let user: String = user.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).take(40).collect();
-    format!(r"\\.\pipe\teamsync-links-{user}")
-}
-
-/// Second instance: hands the link to the running instance. True = delivered.
-#[cfg(windows)]
-pub fn forward_to_primary(link: &str) -> bool {
-    use std::io::Write;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
-    loop {
-        match std::fs::OpenOptions::new().write(true).open(pipe_name()) {
-            Ok(mut f) => return f.write_all(format!("{link}\n").as_bytes()).is_ok(),
-            Err(_) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(100)),
-            Err(_) => return false,
-        }
+    if isolated {
+        format!(r"\\.\pipe\teamsync-links-{user}-{}", crate::instance::profile_tag(base))
+    } else {
+        format!(r"\\.\pipe\teamsync-links-{user}")
     }
 }
 
-#[cfg(not(windows))]
-pub fn forward_to_primary(_link: &str) -> bool {
-    false
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    /// Started a second time: bring the window to the front.
+    Show,
+    Link(String),
 }
 
-/// Running instance: accepts links from other instances.
+fn parse_message(buf: &[u8]) -> Option<Message> {
+    let text = String::from_utf8_lossy(buf);
+    let line = text.lines().next()?.trim();
+    if line == "show" {
+        return Some(Message::Show);
+    }
+    normalize(line).map(Message::Link)
+}
+
+/// Running instance: accepts messages from later starts. `on_message` returns
+/// false while the app is quitting; the other side then waits and takes over.
 #[cfg(windows)]
-pub fn listen(on_link: impl Fn(String) + Send + Sync + 'static) {
-    use tokio::io::AsyncReadExt;
+pub fn listen(name: String, on_message: impl Fn(Message) -> bool + Send + Sync + 'static) {
+    use std::time::Duration;
     use tokio::net::windows::named_pipe::ServerOptions;
-    let on_link = std::sync::Arc::new(on_link);
+    let on_message = std::sync::Arc::new(on_message);
     tauri::async_runtime::spawn(async move {
-        let name = pipe_name();
-        let mut server = match ServerOptions::new().first_pipe_instance(true).create(&name) {
-            Ok(s) => s,
-            Err(_) => return, // another instance already listens
+        let mut server = loop {
+            match ServerOptions::new().first_pipe_instance(true).create(&name) {
+                Ok(s) => break s,
+                // Kapanmakta olan eski örnek adı henüz bırakmamış olabilir.
+                Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+            }
         };
         loop {
-            if server.connect().await.is_err() {
-                continue;
-            }
-            let mut client = server;
-            server = match ServerOptions::new().create(&name) {
-                Ok(s) => s,
-                Err(_) => return,
+            // An error also means "connected, wrote and closed already" (1.x).
+            let _ = server.connect().await;
+            let next = loop {
+                match ServerOptions::new().create(&name) {
+                    Ok(s) => break s,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+                }
             };
-            let cb = on_link.clone();
-            tauri::async_runtime::spawn(async move {
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 256];
-                while let Ok(n) = client.read(&mut chunk).await {
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    if buf.len() > 256 {
-                        return;
-                    }
-                }
-                if let Some(link) = normalize(&String::from_utf8_lossy(&buf)) {
-                    cb(link);
-                }
-            });
+            let client = std::mem::replace(&mut server, next);
+            tauri::async_runtime::spawn(serve(client, on_message.clone()));
         }
     });
 }
 
+#[cfg(windows)]
+async fn serve<F: Fn(Message) -> bool + Send + Sync + 'static>(mut client: tokio::net::windows::named_pipe::NamedPipeServer, on_message: std::sync::Arc<F>) {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 256];
+    let read = async {
+        while let Ok(n) = client.read(&mut chunk).await {
+            buf.extend_from_slice(&chunk[..n]);
+            if n == 0 || buf.contains(&b'\n') || buf.len() > 256 {
+                break;
+            }
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(5), read).await.is_err() || buf.len() > 256 {
+        return;
+    }
+    let Some(msg) = parse_message(&buf) else { return };
+    let ok = tauri::async_runtime::spawn_blocking(move || on_message(msg)).await.unwrap_or(false);
+    if client.write_all(if ok { b"ok\n" } else { b"bye\n" }).await.is_ok() {
+        // Karşı taraf yanıtı okuyup kapatana kadar bekle.
+        let _ = tokio::time::timeout(Duration::from_secs(1), client.read(&mut chunk)).await;
+    }
+}
+
 #[cfg(not(windows))]
-pub fn listen(_on_link: impl Fn(String) + Send + Sync + 'static) {}
+pub fn listen(_name: String, _on_message: impl Fn(Message) -> bool + Send + Sync + 'static) {}
 
 /// Registers `teamsync://` for the current user (skipped in E2E runs).
 #[cfg(windows)]
@@ -120,7 +135,7 @@ pub fn register() -> bool {
     let exe = exe.to_string_lossy().to_string();
     let hkcu = winreg::RegKey::predef(HKEY_CURRENT_USER);
     let Ok((key, _)) = hkcu.create_subkey(format!("Software\\Classes\\{PROTOCOL}")) else { return false };
-    let _ = key.set_value("", &"URL:TeamSync");
+    let _ = key.set_value("", &"URL:Kankord");
     let _ = key.set_value("URL Protocol", &"");
     if let Ok((icon, _)) = key.create_subkey("DefaultIcon") {
         let _ = icon.set_value("", &format!("\"{exe}\",0"));
@@ -146,5 +161,8 @@ mod tests {
         assert!(normalize("teamsync://invite/ABCDE-FGHI3").is_none(), "I is not a code letter");
         assert!(normalize("teamsync://invite/ABC").is_none());
         assert!(normalize("https://invite/ABCDE-FGH23").is_none());
+        assert_eq!(parse_message(b"show\n"), Some(Message::Show));
+        assert_eq!(parse_message(b"teamsync://invite/ABCDE-FGH23\n"), Some(Message::Link("teamsync://invite/ABCDE-FGH23".into())));
+        assert_eq!(parse_message(b"quit\n"), None);
     }
 }

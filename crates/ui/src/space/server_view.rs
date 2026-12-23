@@ -14,6 +14,8 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, HtmlElement, HtmlInputElement};
 
+/// Kanalda ilk çizilen olay sayısı; "daha eski" düğmesi bu kadar artırır.
+const WINDOW: usize = 400;
 const GROUP_GAP: f64 = 7.0 * 60.0 * 1000.0;
 const PANEL_KEY: &str = "teamsync_server_members_panel";
 
@@ -41,6 +43,12 @@ struct View {
     reply_to: Option<(String, String)>,
     editing: Option<String>,
     cooldown: HashMap<String, f64>,
+    /// Kanal başına gönderilmemiş metin (kanal değişince karışmasın).
+    drafts: HashMap<String, String>,
+    /// "Daha eski" ile pencereye eklenen olay sayısı.
+    extra: usize,
+    /// Sonraki çizimde ekrandaki mesaj yerinde kalsın.
+    hold: bool,
 }
 
 thread_local! {
@@ -64,6 +72,44 @@ fn view_ch() -> Option<String> {
 }
 fn active_sid() -> Option<String> {
     v(|x| x.active_sid.clone())
+}
+
+fn channel_key(sid: Option<&str>, ch: Option<&str>) -> Option<String> {
+    Some(format!("{}|{}", sid?, ch?))
+}
+fn current_key() -> Option<String> {
+    v(|x| channel_key(x.view_sid.as_deref(), x.view_ch.as_deref()))
+}
+
+/// Görünen kanalı değiştirir; yazılan metin eski kanalın taslağı olarak kalır.
+fn set_channel(sid: Option<String>, ch: Option<String>) {
+    let old = current_key();
+    let new = channel_key(sid.as_deref(), ch.as_deref());
+    v(|x| {
+        x.view_sid = sid;
+        x.view_ch = ch;
+    });
+    if old == new {
+        return;
+    }
+    let input = dom::input("srv-input");
+    let typed = input.as_ref().map(|i| i.value()).unwrap_or_default();
+    let next = v(|x| {
+        x.reply_to = None;
+        x.editing = None;
+        x.extra = 0;
+        if let Some(k) = old {
+            if typed.trim().is_empty() {
+                x.drafts.remove(&k);
+            } else {
+                x.drafts.insert(k, typed);
+            }
+        }
+        new.and_then(|k| x.drafts.remove(&k)).unwrap_or_default()
+    });
+    if let Some(i) = input {
+        i.set_value(&next);
+    }
 }
 
 fn initials(name: &str) -> String {
@@ -145,26 +191,49 @@ pub fn render_rail() {
     let html: String = list
         .iter()
         .map(|s| {
+            // Yalnız baş harfler anlamsız duruyordu: ad görünür, ipucu "Sunucu: ad".
+            let label = esc(&tv(if s.online { "servers.railLabel" } else { "servers.railOffline" }, &[("name", &s.name)]));
+            let is_active = active.as_deref() == Some(s.sid.as_str());
             format!(
                 r#"
       <button type="button" class="rail-btn rail-server {} {} {}"
-        data-sid="{}" title="{}{}" data-i18n-ignore>
+        data-sid="{}" title="{label}" aria-label="{label}"{} data-i18n-ignore>
         <span class="rail-pill"></span>
         <span class="rail-icon">{}</span>
+        <span class="rail-server-name" aria-hidden="true">{}</span>
         {}
       </button>"#,
-                if active.as_deref() == Some(s.sid.as_str()) { "active" } else { "" },
+                if is_active { "active" } else { "" },
                 if s.online { "" } else { "is-offline" },
                 if s.unread > 0 { "has-unread" } else { "" },
                 esc(&s.sid),
-                esc(&s.name),
-                if s.online { String::new() } else { format!(" — {}", esc(&t("servers.offlineShort"))) },
+                if is_active { r#" aria-current="page""# } else { "" },
                 server_icon_html(&s.name, &s.icon, 48, &s.sid),
+                esc(&s.name),
                 if s.mentions > 0 { format!(r#"<span class="rail-badge">{}</span>"#, if s.mentions > 99 { "99+".into() } else { s.mentions.to_string() }) } else { String::new() }
             )
         })
         .collect();
     host.set_inner_html(&format!("{html}{}", if list.is_empty() { "" } else { r#"<div class="rail-sep rail-sep-servers"></div>"# }));
+    if let Some(a) = dom::qs_in(&host, ".rail-server.active") {
+        let o = web_sys::ScrollIntoViewOptions::new();
+        o.set_block(web_sys::ScrollLogicalPosition::Nearest);
+        o.set_inline(web_sys::ScrollLogicalPosition::Nearest);
+        a.scroll_into_view_with_scroll_into_view_options(&o);
+    }
+    sync_rail_overflow();
+}
+
+/// Sunucu şeridi taşınca kenarlar solar (css .is-overflow-*).
+fn sync_rail_overflow() {
+    let Some(host) = dom::by_id("rail-spaces") else { return };
+    let max = host.scroll_width() - host.client_width();
+    let left = host.scroll_left();
+    for (cls, on) in [("is-overflow-start", max > 1 && left > 1), ("is-overflow-end", max > 1 && left < max - 1)] {
+        if dom::has_class(&host, cls) != on {
+            dom::toggle_class(&host, cls, on);
+        }
+    }
 }
 
 pub fn set_active_server(sid: Option<&str>) {
@@ -182,7 +251,20 @@ pub fn set_active_server(sid: Option<&str>) {
 pub fn render_side() {
     let (Some(name_el), Some(scroll)) = (dom::by_id("ss-name"), dom::by_id("ss-scroll")) else { return };
     let banner = dom::by_id("ss-banner");
+    let (icon_el, hdr) = (dom::by_id("ss-icon"), dom::by_id("ss-header"));
+    dom::set_text_id("ss-overline", &t("servers.overline"));
+    let menu = t("servers.headerMenu");
+    let set_label = |label: &str| {
+        if let Some(h) = &hdr {
+            h.set_title(&menu);
+            dom::set_attr(h, "aria-label", label);
+        }
+    };
     let Some(sid) = active_sid().filter(|s| X::exists(s)) else {
+        set_label(&menu);
+        if let Some(i) = &icon_el {
+            i.set_inner_html("");
+        }
         dom::set_text(&name_el, "");
         scroll.set_inner_html("");
         return;
@@ -192,6 +274,11 @@ pub fn render_side() {
     let ready = X::with_state(&sid, |st| st.members.contains_key(&me)).unwrap_or(false);
     let sname = X::with_state(&sid, |st| st.name.clone()).or_else(|| rec["name"].as_str().map(str::to_string)).unwrap_or_default();
     dom::set_text(&name_el, &sname);
+    set_label(&format!("{menu}: {sname}"));
+    if let Some(i) = &icon_el {
+        let icon = X::with_state(&sid, |st| st.icon.clone()).filter(|i| !i.is_empty()).or_else(|| rec["icon"].as_str().map(str::to_string)).unwrap_or_default();
+        i.set_inner_html(&server_icon_html(&sname, &icon, 32, &sid));
+    }
     if !ready {
         scroll.set_inner_html(&format!(r#"<div class="ss-empty">{}</div>"#, esc(&t("servers.syncing"))));
         render_banner(&sid, banner.as_ref());
@@ -441,14 +528,7 @@ pub fn show_ch(sid: &str, ch: Option<&str>) {
         None => view_ch(),
     };
     let changed = next != view_ch() || changed_server;
-    v(|x| {
-        x.view_sid = Some(sid.to_string());
-        x.view_ch = next.clone();
-        if changed {
-            x.reply_to = None;
-            x.editing = None;
-        }
-    });
+    set_channel(Some(sid.to_string()), next.clone());
     set_active_server(Some(sid));
     render_header();
     render_composer();
@@ -593,7 +673,12 @@ pub fn render_messages(force_bottom: bool) {
         t.get()
     });
     dom::spawn(async move {
-        let events = crate::space::store::channel_events(&sid, &ch, f64::INFINITY, f64::NEG_INFINITY, 400, true).await;
+        let window = WINDOW + v(|x| x.extra);
+        let mut events = crate::space::store::channel_events(&sid, &ch, f64::INFINITY, f64::NEG_INFINITY, window + 1, true).await;
+        let has_local = events.len() > window;
+        if has_local {
+            events.remove(0);
+        }
         if RENDER_TOKEN.with(|t| t.get()) != token || view_sid().as_deref() != Some(sid.as_str()) || view_ch().as_deref() != Some(ch.as_str()) {
             return;
         }
@@ -635,7 +720,7 @@ pub fn render_messages(force_bottom: bool) {
         let html = X::with_state(&sid, |st| {
             let channel_name = st.channels.get(&ch).map(|c| c.name.clone()).unwrap_or_default();
             let more = X::history_more(&sid, &ch);
-            let can_older = !X::is_host(&sid) && X::is_online(&sid) && events.len() >= 20 && more != Some(false);
+            let can_older = has_local || (!X::is_host(&sid) && X::is_online(&sid) && events.len() >= 20 && more != Some(false));
             let mut out = format!(
                 r#"{}<div class="dmx-intro srv-intro"><span class="srv-intro-hash">{}</span><h2>{}</h2><p>{}</p></div>"#,
                 if can_older { format!(r#"<div class="srv-older"><button type="button" class="btn-sec btn-sm" data-older>{}</button></div>"#, esc(&t("servers.loadOlder"))) } else { String::new() },
@@ -765,15 +850,36 @@ pub fn render_messages(force_bottom: bool) {
             out
         });
         let Some(html) = html else { return };
+        // Düzenleme sürerken gelen mesaj yazılanı silmesin.
+        let typed = dom::qs_in(&host, ".srv-edit-input").map(|i| {
+            let mid = dom::closest_el(&i, ".dmx-msg").and_then(|m| dom::data(&m, "mid"));
+            let focused = dom::active_element().is_some_and(|a| a.is_same_node(Some(&i)));
+            let i: HtmlInputElement = i.unchecked_into();
+            let sel = (i.selection_start().ok().flatten().unwrap_or(0), i.selection_end().ok().flatten().unwrap_or(0));
+            (mid, i.value(), sel, focused)
+        });
         host.set_inner_html(&html);
-        if v(|x| x.editing.is_some()) {
+        if let Some(editing) = v(|x| x.editing.clone()) {
             if let Some(i) = dom::qs_in(&host, ".srv-edit-input").map(|i| i.unchecked_into::<HtmlInputElement>()) {
-                let _ = i.focus();
-                let n = i.value().encode_utf16().count() as u32;
-                let _ = i.set_selection_range(n, n);
+                match typed.filter(|d| d.0.as_deref() == Some(editing.as_str())) {
+                    Some((_, text, sel, focused)) => {
+                        i.set_value(&text);
+                        if focused {
+                            let _ = i.focus();
+                            let _ = i.set_selection_range(sel.0, sel.1);
+                        }
+                    }
+                    None => {
+                        let _ = i.focus();
+                        let n = i.value().encode_utf16().count() as u32;
+                        let _ = i.set_selection_range(n, n);
+                    }
+                }
             }
         }
-        if force_bottom || near_bottom {
+        if v(|x| std::mem::take(&mut x.hold)) {
+            host.set_scroll_top(host.scroll_height() - prev_h + prev_top);
+        } else if force_bottom || near_bottom {
             dom::scroll_to_bottom(&host);
         } else if host.scroll_height() != prev_h && prev_top < 40 {
             host.set_scroll_top(host.scroll_height() - prev_h + prev_top);
@@ -823,7 +929,7 @@ pub fn render_composer() {
         placeholder = tv("servers.slowWait", &[("t", &ui::format_elapsed(left + 999.0))]);
     }
     if let Some((_, slow)) = channel.as_ref().filter(|c| c.1 > 0 && !disabled) {
-        note_html = format!(r#"<span class="srv-slow-note">⏱ {}</span>"#, esc(&tv("servers.slowOn", &[("t", &slow_label(*slow))])));
+        note_html = format!(r#"<span class="srv-slow-note">{} {}</span>"#, ui::icon("clock", 12), esc(&tv("servers.slowOn", &[("t", &slow_label(*slow))])));
     }
     let reply = v(|x| x.reply_to.clone());
     if let Some((_, author)) = &reply {
@@ -878,19 +984,28 @@ async fn send() {
     }
     render_composer();
     dom::set_timeout(30, || render_messages(true));
-    if let Err(e) = X::send_message(&sid, &ch, &text, reply.as_deref()).await {
+    let sent = X::send_message(&sid, &ch, &text, reply.as_deref()).await;
+    let here = current_key().as_deref() == Some(key.as_str());
+    if let Err(e) = sent {
+        // Gönderilemeyen metin yazıldığı kanala döner, açık olan başka kanala değil.
+        if here && input.value().is_empty() {
+            input.set_value(&text);
+        } else if !here {
+            v(|x| {
+                x.drafts.entry(key.clone()).or_insert_with(|| text.clone());
+            });
+        }
         if e.reason == "slow" && e.wait > 0.0 {
             v(|x| x.cooldown.insert(key, dom::now() + e.wait));
         } else {
             v(|x| x.cooldown.remove(&key));
-            if input.value().is_empty() {
-                input.set_value(&text);
-            }
         }
         show_error(&e);
         render_composer();
     }
-    render_messages(true);
+    if here {
+        render_messages(true);
+    }
 }
 
 fn panel_open() -> bool {
@@ -1080,7 +1195,7 @@ pub fn open_member_card(sid: &str, fid: &str, anchor: Element) {
                     }
                 }
                 "host" => {
-                    if crate::modals::confirm(&t("servers.offerHost"), &tv("servers.offerHostConfirm", &[("name", &name)])).await && run(X::act(&sid, "host.offer", serde_json::json!({ "fid": fid }))).await {
+                    if crate::modals::confirm_with(&t("servers.offerHost"), &tv("servers.offerHostConfirm", &[("name", &name)]), false, "").await && run(X::act(&sid, "host.offer", serde_json::json!({ "fid": fid }))).await {
                         toast::ok(&tv("servers.offerHostSent", &[("name", &name)]));
                     }
                 }
@@ -1179,7 +1294,7 @@ fn render_typing() {
 
 async fn find_event(id: &str) -> Option<Value> {
     let (sid, ch) = (view_sid()?, view_ch()?);
-    crate::space::store::channel_events(&sid, &ch, f64::INFINITY, f64::NEG_INFINITY, 400, true).await.into_iter().find(|e| e["id"] == id)
+    crate::space::store::get_event(id).await.filter(|e| e["gid"] == sid.as_str() && e["ch"] == ch.as_str())
 }
 
 fn detail(e: &web_sys::Event) -> JsValue {
@@ -1196,9 +1311,23 @@ pub fn bind() {
         dom::on_el(&r, "contextmenu", |e| {
             let Some(b) = dom::closest(&e, "[data-sid]") else { return };
             e.prevent_default();
-            crate::shell::core::set_view("server", dom::data(&b, "sid").as_deref());
-            open_server_menu(b.into());
+            let sid = dom::data(&b, "sid").unwrap_or_default();
+            crate::shell::core::set_view("server", Some(&sid));
+            // Görünüm değişince şerit yeniden çizilir: menü yeni düğmeye bağlanır.
+            let fresh = dom::qs(&format!("#rail-spaces [data-sid=\"{}\"]", crate::util::css_escape(&sid)));
+            open_server_menu(fresh.map_or_else(|| b.into(), Into::into));
         });
+        // Dikey tekerlek şeridi yatay kaydırır (kaydırma çubuğu gizli).
+        let r2 = r.clone();
+        dom::on_el(&r, "wheel", move |e| {
+            let Some(w) = e.dyn_ref::<web_sys::WheelEvent>() else { return };
+            if r2.scroll_width() > r2.client_width() && w.delta_y().abs() > w.delta_x().abs() {
+                r2.set_scroll_left(r2.scroll_left() + w.delta_y() as i32);
+                e.prevent_default();
+            }
+        });
+        dom::on_el(&r, "scroll", |_| sync_rail_overflow());
+        dom::on_el(dom::window().as_ref(), "resize", |_| sync_rail_overflow());
     }
     dom::on_click("ss-header", |e| {
         if let Some(a) = e.current_target().and_then(|t| t.dyn_into::<Element>().ok()) {
@@ -1392,8 +1521,19 @@ pub fn bind() {
             if let Some(o) = dom::closest(&e, "[data-older]") {
                 crate::js::set(o.as_ref(), "disabled", true);
                 dom::spawn(async move {
-                    X::load_older(&sid, &ch).await;
-                    render_messages(false);
+                    // Önce bu cihazdaki daha eskiler, sonra barındırıcıdakiler.
+                    let window = WINDOW + v(|x| x.extra);
+                    let local = crate::space::store::channel_events(&sid, &ch, f64::INFINITY, f64::NEG_INFINITY, window + 1, true).await.len() > window;
+                    if !local {
+                        X::load_older(&sid, &ch).await;
+                    }
+                    if view_sid().as_deref() == Some(sid.as_str()) && view_ch().as_deref() == Some(ch.as_str()) {
+                        v(|x| {
+                            x.extra += WINDOW;
+                            x.hold = true;
+                        });
+                        render_messages(false);
+                    }
                 });
                 return;
             }
@@ -1436,10 +1576,7 @@ pub fn bind() {
         let flag = |k: &str| crate::js::get_bool(&d, k).unwrap_or(false);
         if flag("removed") {
             if view_sid() == sid {
-                v(|x| {
-                    x.view_sid = None;
-                    x.view_ch = None;
-                });
+                set_channel(None, None);
                 if crate::shell::core::current_view() == "server" {
                     crate::shell::core::set_view("friends", None);
                 }
@@ -1462,7 +1599,7 @@ pub fn bind() {
             let ok = view_ch().is_some_and(|c| can(&vs, P::VIEW_CHANNEL, Some(&c)) && X::with_state(&vs, |st| st.channels.contains_key(&c)).unwrap_or(false));
             if !ok {
                 let next = pick_channel(&vs);
-                v(|x| x.view_ch = next);
+                set_channel(Some(vs.clone()), next);
             }
             render_header();
             render_composer();

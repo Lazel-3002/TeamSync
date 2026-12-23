@@ -194,7 +194,22 @@ pub async fn sign_up(email: &str, password: &str, display_name: &str) -> Result<
 }
 
 pub async fn get_user() -> Option<Value> {
-    http("GET", "/auth/v1/user", None, &[], true).await.ok().map(|(_, v)| v)
+    fetch_user().await.ok()
+}
+
+/// Oturumu sunucuya sorar (iptal edilmiş oturum burada hata verir).
+pub async fn fetch_user() -> Result<Value> {
+    http("GET", "/auth/v1/user", None, &[], true).await.map(|(_, v)| v)
+}
+
+/// Bu hesabın DİĞER oturumlarını kapatır.
+pub async fn sign_out_others() -> bool {
+    http("POST", "/auth/v1/logout?scope=others", None, &[], true).await.is_ok()
+}
+
+/// Oturumdaki kullanıcının parolasını değiştirir (giriş kodu yenileme).
+pub async fn update_password(password: &str) -> Result<()> {
+    http("PUT", "/auth/v1/user", Some(Body::Json(json!({ "password": password }))), &[], true).await.map(|_| ())
 }
 
 pub async fn sign_out() {
@@ -222,6 +237,15 @@ pub fn from(table: &str) -> Query {
 impl Query {
     pub fn eq(mut self, col: &str, val: &str) -> Self {
         self.params.push(format!("{col}=eq.{}", enc(val)));
+        self
+    }
+    pub fn gt(mut self, col: &str, val: &str) -> Self {
+        self.params.push(format!("{col}=gt.{}", enc(val)));
+        self
+    }
+    /// Yalnızca düz kimlikler için (virgül/parantez içermeyen değerler).
+    pub fn is_in(mut self, col: &str, vals: &[String]) -> Self {
+        self.params.push(format!("{col}=in.({})", enc(&vals.join(","))));
         self
     }
     pub fn order(mut self, col: &str, ascending: bool) -> Self {
@@ -257,6 +281,14 @@ impl Query {
     pub async fn upsert(self, row: Value, on_conflict: &str) -> Result<()> {
         let url = self.url(&[format!("on_conflict={}", enc(on_conflict))]);
         http("POST", &url, Some(Body::Json(row)), &[("Prefer", "resolution=merge-duplicates,return=minimal".into())], true).await.map(|_| ())
+    }
+    /// Süzgeçsiz silme yapılmaz.
+    pub async fn delete(self) -> Result<()> {
+        if self.params.is_empty() {
+            return Err(Error { status: 400, code: String::new(), message: "delete needs a filter".into(), network: false });
+        }
+        let url = self.url(&[]);
+        http("DELETE", &url, None, &[("Prefer", "return=minimal".into())], true).await.map(|_| ())
     }
     pub async fn update(self, patch: Value) -> Result<()> {
         let url = self.url(&[]);

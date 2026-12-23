@@ -604,3 +604,13 @@ pub fn location_search_param(name: &str) -> Option<String> {
     let params = web_sys::UrlSearchParams::new_with_str(&search).ok()?;
     params.get(name)
 }
+
+/// Oynatır. Kaynak hemen değişirse `play()` reddedilir (AbortError); yeni kaynak
+/// kendi `play()` çağrısıyla sürer, yakalanmayan hata olarak görünmesin.
+pub fn play(el: &web_sys::HtmlMediaElement) {
+    if let Ok(p) = el.play() {
+        spawn(async move {
+            let _ = wasm_bindgen_futures::JsFuture::from(p).await;
+        });
+    }
+}

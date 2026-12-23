@@ -1,4 +1,4 @@
-//! Teams-inspired shell pieces on top of shell::core: rail (calendar, calls,
+//! Teams-inspired shell pieces on top of shell::core: rail (calls,
 //! meeting menu, settings, account menu), DM header (call, add people, find
 //! in chat, more menu, Chat / Files / Photos tabs) and the call screen
 //! (labelled toolbar in the top bar, timer, "Calling…" stage when alone).
@@ -15,8 +15,7 @@ use web_sys::{Element, HtmlElement, HtmlInputElement};
 
 mod icon {
     pub const VIDEO: &str = r#"<rect x="2" y="6" width="14" height="12" rx="3"/><path d="M16 10.5 22 7v10l-6-3.5"/>"#;
-    pub const LINK: &str = r#"<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>"#;
-    pub const CAL: &str = r#"<rect x="3" y="4" width="18" height="18" rx="3"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>"#;
+    pub const PHONE: &str = r#"<rect x="6" y="2" width="12" height="20" rx="2"/><path d="M11 18h2"/>"#;
     pub const USER: &str = r#"<circle cx="12" cy="8" r="4"/><path d="M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1"/>"#;
     pub const COPY: &str = r#"<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>"#;
     pub const GEAR: &str = r#"<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>"#;
@@ -40,6 +39,7 @@ thread_local! {
     static DM_TAB_FID: RefCell<Option<String>> = const { RefCell::new(None) };
     static FIND: RefCell<(Vec<HtmlElement>, i32)> = const { RefCell::new((Vec::new(), -1)) };
     static CONNECTED_AT: Cell<f64> = const { Cell::new(0.0) };
+    static TIMER_ROOM: RefCell<String> = const { RefCell::new(String::new()) };
     static STAGE_KEY: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
@@ -103,8 +103,7 @@ pub fn open_meet_menu(anchor: Element) {
             <button type="submit" class="ts-pill-btn is-primary">{}</button>
           </div>
         </form>
-        <button type="button" class="ts-menu-row" data-meet="schedule">{}<span class="ts-menu-text"><span>{}</span><small>{}</small></span></button>
-        <button type="button" class="ts-menu-row" data-meet="advanced">{}<span class="ts-menu-text"><span>{}</span></span></button>
+        <button type="button" class="ts-menu-row" data-meet="advanced">{}<span class="ts-menu-text"><span>{}</span><small>{}</small></span></button>
       </div>"#,
         esc(&t("meet.title")),
         esc(&t("meet.lead")),
@@ -114,11 +113,9 @@ pub fn open_meet_menu(anchor: Element) {
         esc(&t("meet.joinLabel")),
         esc(&t("meet.joinPlaceholder")),
         esc(&t("meet.joinBtn")),
-        svg(icon::CAL, 18, 2.0),
-        esc(&t("meet.schedule")),
-        esc(&t("meet.scheduleDesc")),
-        svg(icon::LINK, 18, 2.0),
-        esc(&t("meet.advanced"))
+        ui::icon("lock", 18),
+        esc(&t("meet.advanced")),
+        esc(&t("meet.advancedDesc"))
     );
     let pop = ui::popover(&html, Anchor::El(anchor), "ts-menu-pop", "right", None);
     dom::on_el(&pop, "click", |e| {
@@ -126,10 +123,7 @@ pub fn open_meet_menu(anchor: Element) {
         ui::close_popover();
         match dom::data(&b, "meet").as_deref() {
             Some("create") => meet_now(""),
-            Some("schedule") => {
-                crate::shell::core::set_view("calendar", None);
-                dom::set_timeout(60, || super::calendar::open_editor(None, None));
-            }
+
             Some("advanced") => {
                 if in_call() {
                     toast::warn(&t("shell.youInCall"));
@@ -255,8 +249,10 @@ fn render_media_pane() {
     let shared = |m: &Value| esc(&tv("dmh.sharedBy", &[("name", &who(m)), ("when", &when(m))]));
     let tab = DM_TAB.with(|d| d.borrow().clone());
     let empty = |k: &str| format!(r#"<div class="dm-media-empty">{}<p>{}</p></div>"#, svg(icon::FILE, 40, 1.5), esc(&t(k)));
+    // Karşı taraftan gelen içerik: yalnızca data:/blob: adresleri gösterilir.
+    let safe = |m: &Value| crate::util::safe_media_url(m["content"].as_str().unwrap_or(""), m["type"].as_str().unwrap_or(""));
     if tab == "photos" {
-        let media: Vec<&Value> = msgs.iter().filter(|m| m["type"] == "image" || m["type"] == "video").rev().collect();
+        let media: Vec<&Value> = msgs.iter().filter(|m| (m["type"] == "image" || m["type"] == "video") && !safe(m).is_empty()).rev().collect();
         host.set_inner_html(&if media.is_empty() {
             empty("dmh.noPhotos")
         } else {
@@ -265,7 +261,7 @@ fn render_media_pane() {
                 media
                     .iter()
                     .map(|m| {
-                        let src = esc(m["content"].as_str().unwrap_or(""));
+                        let src = esc(&safe(m));
                         let name = esc(m["fileName"].as_str().unwrap_or(""));
                         if m["type"] == "image" {
                             format!(r#"<figure class="dm-photo"><img src="{src}" class="chat-img" alt="{name}" data-media-name="{name}" loading="lazy" /><figcaption>{}</figcaption></figure>"#, shared(m))
@@ -278,7 +274,7 @@ fn render_media_pane() {
         });
         return;
     }
-    let files: Vec<&Value> = msgs.iter().filter(|m| m["type"] == "file").rev().collect();
+    let files: Vec<&Value> = msgs.iter().filter(|m| m["type"] == "file" && !safe(m).is_empty()).rev().collect();
     host.set_inner_html(&if files.is_empty() {
         empty("dmh.noFiles")
     } else {
@@ -299,7 +295,7 @@ fn render_media_pane() {
                         svg(icon::FILE, 22, 2.0),
                         esc(name),
                         shared(m),
-                        esc(m["content"].as_str().unwrap_or("")),
+                        esc(&safe(m)),
                         esc(&t("dmh.download")),
                         svg(icon::DOWNLOAD, 18, 2.0),
                         e = esc(&ext),
@@ -431,15 +427,19 @@ fn open_dm_more(anchor: Element) {
     let Some(fid) = active_fid() else { return };
     let f = super::friend(&fid).unwrap_or_default();
     let pinned = crate::shell::dm::is_pinned(&format!("f:{fid}"));
-    let row = |ic: &str, k: &str, label: String, cls: &str| format!(r#"<button type="button" class="ts-menu-row {cls}" data-dm-more="{k}">{}<span class="ts-menu-text"><span>{}</span></span></button>"#, svg(ic, 18, 2.0), esc(&label));
+    let row = |ic: &str, k: &str, label: String, cls: &str| format!(r#"<button type="button" class="ts-menu-row {cls}" data-dm-more="{k}">{}<span class="ts-menu-text"><span>{}</span></span></button>"#, if ic.starts_with("<svg") { ic.to_string() } else { svg(ic, 18, 2.0) }, esc(&label));
+    let is_friend = !f.name.is_empty() && !f.temporary;
     let html = format!(
-        r#"<div class="ts-menu ts-row-menu" data-i18n-ignore>{}{}{}{}<div class="ts-menu-sep"></div>{}</div>"#,
+        r#"<div class="ts-menu ts-row-menu" data-i18n-ignore>{}{}{}{}<div class="ts-menu-sep"></div>{}{}{}</div>"#,
         row(icon::USER, "profile", t("dm.toggleProfile"), ""),
         row(icon::PIN, "pin", t(if pinned { "chat.unpin" } else { "chat.pin" }), ""),
         row(if f.is_muted { icon::BELL } else { icon::BELL_OFF }, "mute", t(if f.is_muted { "dmh.unmute" } else { "dmh.mute" }), ""),
         row(icon::COPY, "copy", t("dmh.copyId"), ""),
-        row(icon::X, "close", t("dmh.closeChat"), "is-danger")
+        row(icon::X, "close", t("dmh.closeChat"), ""),
+        if is_friend { row(&ui::icon("userMinus", 18), "remove", t("friends.removeTitle"), "is-danger") } else { String::new() },
+        row(&ui::icon("ban", 18), "block", t("friends.block"), "is-danger")
     );
+    let name = if f.name.is_empty() { fid.clone() } else { f.name.clone() };
     let pop = ui::popover(&html, Anchor::El(anchor), "", "bottom", None);
     dom::on_el(&pop, "click", move |e| {
         let Some(b) = dom::closest(&e, "[data-dm-more]") else { return };
@@ -450,6 +450,16 @@ fn open_dm_more(anchor: Element) {
             Some("mute") => crate::friends::toggle_mute_friend(&fid),
             Some("copy") => ui::copy_text(&fid),
             Some("close") => crate::shell::dm::hide_chat(&fid),
+            Some(k @ ("remove" | "block")) => {
+                let (fid, name, block) = (fid.clone(), name.clone(), k == "block");
+                dom::spawn(async move {
+                    if block {
+                        crate::shell::friends::confirm_block(&fid, &name).await;
+                    } else {
+                        crate::friends::remove_friend(&fid).await;
+                    }
+                });
+            }
             _ => {}
         }
     });
@@ -535,7 +545,8 @@ fn build_call_toolbar() {
         timer.set_id("call-timer");
         dom::set_attr(&timer, "data-i18n-ignore", "");
         let _ = lead.prepend_with_node_1(&timer);
-        if let Some(s) = dom::qs_in(&lead, "svg") {
+        // `dom::qs_in` yalnızca HTML öğesi döndürür; SVG doğrudan aranır.
+        if let Ok(Some(s)) = lead.query_selector("svg") {
             s.remove();
         }
         let chip = dom::create_with("span", "call-id-chip", "");
@@ -552,6 +563,13 @@ fn build_call_toolbar() {
             dom::set_attr(&copy, "data-i18n-title", "call.copyRoomId");
             copy.set_title(&t("call.copyRoomId"));
             let _ = chip.append_child(&copy);
+            let phone = dom::create_with("button", "call-id-copy", &svg(icon::PHONE, 14, 2.0));
+            phone.set_id("btn-room-qr");
+            dom::set_attr(&phone, "type", "button");
+            dom::set_attr(&phone, "data-i18n-title", "call.openOnPhone");
+            phone.set_title(&t("call.openOnPhone"));
+            dom::on_el(&phone, "click", |_| crate::room_qr::open(""));
+            let _ = chip.append_child(&phone);
         }
         let _ = lead.append_child(&chip);
     }
@@ -591,7 +609,11 @@ fn build_call_toolbar() {
         let _ = g_view.append_child(&inv);
     }
     let vol_wrap = dom::qs_in(&bar, ".vol-wrap");
-    for id in ["wb-btn", "act-btn", "rec"] {
+    // Etkinlikler görüşmenin ana parçası: "Diğer" menüsüne gömülmez.
+    if let Some(act) = dom::by_id("act-btn") {
+        let _ = g_tools.insert_before(&act, Some(&more));
+    }
+    for id in ["wb-btn", "rec"] {
         if let Some(b) = dom::by_id(id) {
             let _ = panel.append_child(&b);
         }
@@ -703,29 +725,40 @@ fn build_call_toolbar() {
         match dom::data(&b, "stage").as_deref() {
             Some("invite") => dom::click_id("btn-show-server-invites"),
             Some("copy") => dom::click_id("btn-copy-id"),
+            Some("phone") => crate::room_qr::open(""),
             _ => {}
         }
     });
 }
 
+/// Bu ODADA geçen süre: odaya girince başlar (yalnızken de), çıkınca sıfırlanır.
+/// Arama geçmişindeki "bağlı kalınan süre" ayrıdır (call_log.rs).
 fn tick_timer() {
     let Some(el) = dom::by_id("call-timer") else { return };
-    if !in_call() {
+    let set = |text: &str| {
+        if dom::text_of(&el) != text {
+            dom::set_text(&el, text);
+        }
+    };
+    let (room, joined) = state::with(|s| (s.room.clone(), s.joined_at));
+    if room.is_empty() {
         CONNECTED_AT.with(|c| c.set(0.0));
-        dom::set_text(&el, "--:--");
+        TIMER_ROOM.with(|r| r.borrow_mut().clear());
+        set("0:00");
         return;
     }
-    if !state::with(|s| s.peers.is_empty()) && CONNECTED_AT.with(|c| c.get()) == 0.0 {
-        CONNECTED_AT.with(|c| c.set(dom::now()));
+    let now = dom::now();
+    if TIMER_ROOM.with(|r| *r.borrow() != room) || CONNECTED_AT.with(|c| c.get()) == 0.0 {
+        TIMER_ROOM.with(|r| *r.borrow_mut() = room);
+        CONNECTED_AT.with(|c| c.set(if joined > 0.0 && joined <= now { joined } else { now }));
     }
-    let at = CONNECTED_AT.with(|c| c.get());
-    if at == 0.0 {
-        dom::set_text(&el, "--:--");
-        return;
-    }
-    let s = ((dom::now() - at) / 1000.0).floor() as u64;
+    let s = ((now - CONNECTED_AT.with(|c| c.get())) / 1000.0).max(0.0) as u64;
     let (h, m, sec) = (s / 3600, (s % 3600) / 60, s % 60);
-    dom::set_text(&el, &if h > 0 { format!("{h}:{m:02}:{sec:02}") } else { format!("{m:02}:{sec:02}") });
+    set(&if h > 0 { format!("{h}:{m:02}:{sec:02}") } else { format!("{m}:{sec:02}") });
+    let title = t("call.timerTitle");
+    if el.title() != title {
+        el.set_title(&title);
+    }
 }
 
 pub fn sync_stage() {
@@ -754,7 +787,9 @@ pub fn sync_stage() {
     let target = out.as_ref().filter(|_| ringing).and_then(|o| o.fids.first().cloned());
     let f = target.as_deref().and_then(super::friend);
     let (my_av, my_name, my_fid, room) = state::with(|s| (s.my_avatar.clone(), s.my_name.clone(), s.friend_id.clone(), s.room.clone()));
-    let key = format!("{}|{}|{}|{}|{}", if ringing { "r" } else { "w" }, target.clone().unwrap_or_default(), f.as_ref().and_then(|f| f.avatar.clone()).unwrap_or_default(), my_av.clone().unwrap_or_default(), room);
+    // Katılan taraf ilk eşe bağlanana kadar "Bağlanıyor…" görür.
+    let connecting = !ringing && state::with(|s| s.is_joining);
+    let key = format!("{}|{}|{}|{}|{}", if ringing { "r" } else if connecting { "c" } else { "w" }, target.clone().unwrap_or_default(), f.as_ref().and_then(|f| f.avatar.clone()).unwrap_or_default(), my_av.clone().unwrap_or_default(), room);
     if STAGE_KEY.with(|k| *k.borrow() == key) {
         return;
     }
@@ -768,7 +803,7 @@ pub fn sync_stage() {
     stage.set_inner_html(&format!(
         r#"<div class="call-stage-av {}">{av}</div><strong class="call-stage-title">{}</strong>{}{}"#,
         if ringing { "is-ringing" } else { "" },
-        esc(&t(if ringing { "call.calling" } else { "call.waiting" })),
+        esc(&t(if ringing { "call.calling" } else if connecting { "call.connecting" } else { "call.waiting" })),
         match (&f, ringing) {
             (Some(f), true) => format!(r#"<span class="call-stage-sub">{}{}</span>"#, esc(&f.name), if extra > 1 { format!(" +{}", extra - 1) } else { String::new() }),
             _ => String::new(),
@@ -777,11 +812,13 @@ pub fn sync_stage() {
             String::new()
         } else {
             format!(
-                r#"<div class="call-stage-actions"><button type="button" class="ts-pill-btn is-primary" data-stage="invite">{}<span>{}</span></button><button type="button" class="ts-pill-btn" data-stage="copy">{}<span>{}</span></button></div>"#,
+                r#"<div class="call-stage-actions"><button type="button" class="ts-pill-btn is-primary" data-stage="invite">{}<span>{}</span></button><button type="button" class="ts-pill-btn" data-stage="copy">{}<span>{}</span></button><button type="button" class="ts-pill-btn" data-stage="phone">{}<span>{}</span></button></div>"#,
                 svg(icon::ADD_USER, 16, 2.0),
                 esc(&t("call.inviteSomeone")),
                 svg(icon::COPY, 16, 2.0),
-                esc(&t("call.copyRoomId"))
+                esc(&t("call.copyRoomId")),
+                svg(icon::PHONE, 16, 2.0),
+                esc(&t("call.openOnPhone"))
             )
         }
     ));
@@ -792,7 +829,7 @@ pub fn sync_stage() {
 pub fn init() {
     build_call_toolbar();
     dom::on_click("rail-brand", |_| crate::shell::core::set_view("friends", None));
-    dom::on_click("rail-calendar", |_| crate::shell::core::set_view("calendar", None));
+
     dom::on_click("rail-calls", |_| crate::shell::core::set_view("calls", None));
     dom::on_click("rail-meet", |e| {
         if let Some(a) = el_of(&e) {

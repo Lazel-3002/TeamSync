@@ -1,4 +1,4 @@
-h# TeamSync — Rust rewrite
+# TeamSync — Rust rewrite
 
 The Electron/JavaScript app is being rewritten in Rust on branch `rust-rewrite`.
 
@@ -22,7 +22,7 @@ message formats and encryption).
 Electron APIs → Rust replacements:
 
 - `BrowserWindow`, tray, custom notification/tray/cursor windows → Tauri windows + `crates/ui` pages
-- `safeStorage` → Windows DPAPI (`windows` crate); old Electron `v10` blobs are migrated
+- `safeStorage` → same file format (`v10`, key in `Local State` protected by Windows DPAPI), so 1.x can still read the files
 - `robotjs` → `enigo`; `uiohook-napi` / `globalShortcut` → Win32 low-level hooks
 - `electron-updater` → GitHub Releases check + silent NSIS install
 - `@ghostery/adblocker-electron` → `adblock` (Brave's adblock-rust)
@@ -46,13 +46,15 @@ to `main` with a new version publishes a release (`.github/workflows/release.yml
 
 ## Migration from 1.x (Electron)
 
-- Profile: same folder (`%APPDATA%\TeamSync`); `safeStorage` (v10) blobs are
-  re-encrypted with DPAPI on first start.
+- Profile: same folder (`%APPDATA%\TeamSync`); secret files keep Electron's v10
+  format. Settings, friends and messages (localStorage, IndexedDB) are copied into
+  the new profile before the first start (`app/src/migrate.rs`, `ui/src/migration.rs`);
+  the originals are only read. Log: `<profile>/migration.log`.
 - Updates: releases carry `latest.yml`, so the Electron app's electron-updater
   installs 2.x like any update (`--updated /S --force-run`).
 - Installer: `crates/app/windows/hooks.nsh` silently removes the Electron install
-  (`%LOCALAPPDATA%\Programs	eamsync`, "Uninstall TeamSync.exe") before installing
-  to `%LOCALAPPDATA%\TeamSync`, and starts the app afterwards on `--force-run`.
+  (`%LOCALAPPDATA%\Programs\teamsync`, "Uninstall TeamSync.exe" or, since 1.0.20,
+  "Uninstall SkyBuddi.exe") before installing to `%LOCALAPPDATA%\Kankord`, and starts the app afterwards on `--force-run`.
   Not yet tried against a real 1.x install.
 
 ## Progress

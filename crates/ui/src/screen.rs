@@ -5,18 +5,44 @@
 //! screen/window picker from `getDisplayMedia`, so the share modal now only
 //! offers the "share system audio" choice and a button that opens it.
 
-use crate::i18n::t;
+use crate::i18n::{t, tv};
 use crate::settings::{USER_SHARE_SYSTEM_AUDIO_KEY, USER_STREAM_FPS_KEY, USER_STREAM_PREVIEWS_KEY};
 use crate::{dom, js, rtc, state, storage, video};
 use serde_json::json;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::*;
 
+/// Kaydın karıştırıcısı. Düğümler burada tutulur: çöp toplayıcı alırsa ses kesilir.
+struct Mix {
+    ctx: AudioContext,
+    dest: MediaStreamAudioDestinationNode,
+    nodes: Vec<(String, MediaStreamAudioSourceNode)>,
+}
+
 thread_local! {
-    static MIX_CTX: RefCell<Option<AudioContext>> = const { RefCell::new(None) };
+    static MIX: RefCell<Option<Mix>> = const { RefCell::new(None) };
+    static STARTING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Ekran seçici açık: ikinci bir paylaşım başlatılmaz.
+pub fn is_share_starting() -> bool {
+    STARTING.with(|s| s.get())
+}
+
+/// Paylaşılan tüm ekran mı? Tek pencere paylaşılırken denetim verilmez: fare
+/// konumu ekranın tamamına göre uygulanır, başka pencerelere tıklanırdı.
+pub fn shares_whole_screen() -> bool {
+    let Some(stream) = state::with(|s| s.screen_stream.clone()) else { return false };
+    let track = stream.get_video_tracks().get(0);
+    if js::is_nullish(&track) {
+        return false;
+    }
+    let surface = js::call(&track, "getSettings", &[]).ok().and_then(|s| js::get_str(&s, "displaySurface"));
+    // Bildirmeyen sürümde eskisi gibi izin verilir.
+    surface.is_none_or(|s| s.is_empty() || s == "monitor")
 }
 
 fn quality() -> String {
@@ -57,10 +83,15 @@ pub fn limit_video_bitrate(sender: &RtcRtpSender) {
 }
 
 pub async fn show_share_modal() {
+    if is_share_starting() {
+        return;
+    }
     let Some(wrap) = dom::by_id("sources") else { return };
     let previews = storage::get(USER_STREAM_PREVIEWS_KEY).as_deref() != Some("0");
+    // Varsayılan KAPALI: sistem sesi, uygulamanın çaldığı katılımcı seslerini de
+    // yakalar; açıkken herkes kendi sesini yankı olarak duyar.
     if let Some(a) = dom::input("share-audio") {
-        a.set_checked(storage::get(USER_SHARE_SYSTEM_AUDIO_KEY).as_deref() != Some("0"));
+        a.set_checked(storage::get(USER_SHARE_SYSTEM_AUDIO_KEY).as_deref() == Some("1"));
     }
     wrap.set_inner_html("");
     let div = dom::create("div");
@@ -88,18 +119,34 @@ fn attach_video(stream: &MediaStream) -> HtmlVideoElement {
 }
 
 pub async fn start_screen_share() {
-    if let Err(e) = try_start().await {
-        crate::modals::alert(&format!("Ekran paylaşım hatası: {}", js::js_err(e)));
+    let room = state::with(|s| s.room.clone());
+    if room.is_empty() || STARTING.with(|s| s.replace(true)) {
+        return;
+    }
+    let r = try_start(&room).await;
+    STARTING.with(|s| s.set(false));
+    if let Err(e) = r {
+        // Seçici "Vazgeç" ile kapatıldı: hata değildir. (Sistem izni yoksa ileti "by system" der.)
+        let message = js::get_str(&e, "message").unwrap_or_default();
+        if js::get_str(&e, "name").as_deref() == Some("NotAllowedError") && !message.contains("system") {
+            return;
+        }
+        crate::modals::alert(&tv("share.failed", &[("error", &js::js_err(e))]));
     }
 }
 
-async fn try_start() -> Result<(), JsValue> {
+async fn try_start(room: &str) -> Result<(), JsValue> {
+    // Yarım kalmış eski yakalama ezilmeden durdurulur.
+    if let Some(old) = state::with_mut(|s| s.screen_stream.take()) {
+        crate::audio::stop_stream(&old);
+    }
     let (w, h, ideal_fps) = video_constraints();
     let share_audio = dom::checked("share-audio");
     let preferred = storage::get(USER_STREAM_FPS_KEY).and_then(|v| v.parse::<u32>().ok()).filter(|v| *v > 0).unwrap_or(ideal_fps);
     let fps = if state::with(|s| s.game_mode) { 15 } else { preferred.clamp(15, 60) };
     let c = DisplayMediaStreamConstraints::new();
-    c.set_audio(&JsValue::from_bool(share_audio));
+    // restrictOwnAudio: destekleyen sürüm bu sayfanın kendi sesini yakalamaz.
+    c.set_audio(&if share_audio { crate::jsobj! { "restrictOwnAudio" => true } } else { JsValue::FALSE });
     c.set_video(&crate::jsobj! {
         "width" => crate::jsobj! { "ideal" => w },
         "height" => crate::jsobj! { "ideal" => h },
@@ -107,14 +154,25 @@ async fn try_start() -> Result<(), JsValue> {
     });
     let md = dom::window().navigator().media_devices()?;
     let stream: MediaStream = JsFuture::from(md.get_display_media_with_constraints(&c)?).await?.dyn_into()?;
+    // Seçici açıkken odadan çıkıldıysa yakalama hemen bırakılır: yoksa sonraki
+    // odada herkese giderdi.
+    if state::with(|s| s.room != room) {
+        crate::audio::stop_stream(&stream);
+        return Ok(());
+    }
     let track: MediaStreamTrack = stream.get_video_tracks().get(0).dyn_into()?;
     // The user may have unticked audio in the picker: then there is none.
     let audio_track = stream.get_audio_tracks().get(0).dyn_into::<MediaStreamTrack>().ok();
-    state::with_mut(|s| s.screen_stream = Some(stream.clone()));
+    state::with_mut(|s| s.screen_stream = Some(Clone::clone(&stream)));
+    // Uzaktan kontrol hangi ekranın paylaşıldığını bilmeli (ikinci ekran, tek pencere).
+    let shared: MediaStreamTrack = Clone::clone(&track);
+    dom::spawn(async move {
+        crate::bridge::set_shared_track(Some(&shared)).await;
+    });
     for (_, p) in state::peers() {
         let pc = p.borrow().pc.clone();
         if let Some(sender) = pc.as_ref().and_then(rtc::video_sender) {
-            let (t2, s2) = (track.clone(), sender.clone());
+            let (t2, s2) = (Clone::clone(&track), sender.clone());
             dom::spawn(async move {
                 match JsFuture::from(s2.replace_track(Some(&t2))).await {
                     Ok(_) => limit_video_bitrate(&s2),
@@ -124,7 +182,7 @@ async fn try_start() -> Result<(), JsValue> {
         }
         // Same pre-opened sender + replaceTrack pattern; old clients → false.
         if let Some(a) = &audio_track {
-            rtc::send_screen_audio_to_peer(&p, Some(a.clone()));
+            rtc::send_screen_audio_to_peer(&p, Some(Clone::clone(a)));
         }
     }
     state::with_mut(|s| s.is_sharing = true);
@@ -132,20 +190,26 @@ async fn try_start() -> Result<(), JsValue> {
     rtc::broadcast(json!({ "type": "sharing", "sharing": true, "audio": audio_track.is_some() }));
     // Muted locally: the sharer hears system audio from their own speakers.
     video::add_video_card("self", &format!("{} ({})", state::my_name(), t("common.you")), &attach_video(&stream), true);
-    let cb = Closure::<dyn FnMut()>::new(stop_screen_share);
+    // Yalnızca HÂLÂ etkin olan paylaşımın bitişi paylaşımı durdurur.
+    let own = stream.id();
+    let cb = Closure::<dyn FnMut()>::new(move || {
+        if state::with(|s| s.screen_stream.as_ref().is_some_and(|x| x.id() == own)) {
+            stop_screen_share();
+        }
+    });
     track.set_onended(Some(cb.as_ref().unchecked_ref()));
     cb.forget();
     Ok(())
 }
 
 pub fn stop_screen_share() {
-    let Some(stream) = state::with_mut(|s| {
-        s.is_sharing = false;
-        s.screen_stream.take()
-    }) else {
+    let (was_sharing, stream) = state::with_mut(|s| (std::mem::replace(&mut s.is_sharing, false), s.screen_stream.take()));
+    if let Some(s) = &stream {
+        crate::audio::stop_stream(s);
+    }
+    if !was_sharing && stream.is_none() {
         return;
-    };
-    crate::audio::stop_stream(&stream);
+    }
     let blank = state::with(|s| s.local_stream.clone()).and_then(|l| l.get_video_tracks().get(0).dyn_into::<MediaStreamTrack>().ok());
     for (_, p) in state::peers() {
         let pc = p.borrow().pc.clone();
@@ -156,6 +220,9 @@ pub fn stop_screen_share() {
         rtc::send_screen_audio_to_peer(&p, None);
     }
     crate::control::on_share_stopped();
+    dom::spawn(async {
+        crate::bridge::set_shared_track(None).await;
+    });
     dom::class_id("share", "off", false);
     rtc::broadcast(json!({ "type": "sharing", "sharing": false }));
     video::remove_video_card("self", true);
@@ -164,17 +231,23 @@ pub fn stop_screen_share() {
 /// MediaRecorder only records the FIRST audio track of a stream, so mic and
 /// all peers are mixed into one track first.
 pub fn start_recording() {
+    // Önceki kaydın dosyası yazılırken yenisi başlarsa parçaları ona karışırdı.
+    if state::with(|s| s.is_recording || s.recorder.is_some()) {
+        return;
+    }
     let Some(local) = state::with(|s| s.local_stream.clone()) else { return };
-    let mixed = (|| -> Option<(MediaStream, AudioContext)> {
+    close_mix();
+    let mixed = (|| -> Option<MediaStream> {
         let ctx = AudioContext::new().ok()?;
-        let dest = ctx.create_media_stream_destination().ok()?;
+        let Ok(dest) = ctx.create_media_stream_destination() else {
+            let _ = ctx.close();
+            return None;
+        };
+        let out = dest.stream();
+        MIX.with(|m| *m.borrow_mut() = Some(Mix { ctx, dest, nodes: Vec::new() }));
         let add = |t: JsValue| {
             if let Ok(t) = t.dyn_into::<MediaStreamTrack>() {
-                if let Ok(ms) = MediaStream::new_with_tracks(&js_sys::Array::of1(&t)) {
-                    if let Ok(src) = ctx.create_media_stream_source(&ms) {
-                        let _ = src.connect_with_audio_node(&dest);
-                    }
-                }
+                recording_add_track(&t);
             }
         };
         local.get_audio_tracks().iter().for_each(add);
@@ -187,22 +260,16 @@ pub fn start_recording() {
                 s.get_audio_tracks().iter().for_each(add);
             }
         }
-        Some((dest.stream(), ctx))
+        Some(out)
     })();
-    let stream = match mixed {
-        Some((s, ctx)) => {
-            MIX_CTX.with(|m| *m.borrow_mut() = Some(ctx));
-            s
-        }
-        None => MediaStream::new_with_tracks(&local.get_audio_tracks()).unwrap_or(local.clone()),
-    };
+    let stream = mixed.unwrap_or_else(|| MediaStream::new_with_tracks(&local.get_audio_tracks()).unwrap_or(Clone::clone(&local)));
     let opts = MediaRecorderOptions::new();
     opts.set_mime_type("audio/webm;codecs=opus");
     let rec = match MediaRecorder::new_with_media_stream_and_media_recorder_options(&stream, &opts) {
         Ok(r) => r,
         Err(e) => {
-            close_mix_ctx();
-            crate::modals::alert(&format!("Kayıt başlatılamadı: {}", js::js_err(e)));
+            close_mix();
+            crate::modals::alert(&tv("rec.failed", &[("error", &js::js_err(e))]));
             return;
         }
     };
@@ -234,13 +301,13 @@ pub fn start_recording() {
             // The download reads the blob asynchronously; revoke later.
             dom::set_timeout(60_000, move || crate::util::revoke_url(&url));
         }
-        close_mix_ctx();
+        close_mix();
     });
     rec.set_onstop(Some(on_stop.as_ref().unchecked_ref()));
     on_stop.forget();
     if let Err(e) = rec.start_with_time_slice(1000) {
-        close_mix_ctx();
-        crate::modals::alert(&format!("Kayıt başlatılamadı: {}", js::js_err(e)));
+        close_mix();
+        crate::modals::alert(&tv("rec.failed", &[("error", &js::js_err(e))]));
         return;
     }
     state::with_mut(|s| {
@@ -253,9 +320,28 @@ pub fn start_recording() {
     dom::class_id("rec", "rec", true);
 }
 
-fn close_mix_ctx() {
-    if let Some(c) = MIX_CTX.with(|m| m.borrow_mut().take()) {
-        let _ = c.close();
+/// Kayıt sürerken gelen ses parçası da kayda girer: sonradan katılanlar ve
+/// değiştirilen mikrofon. Kayıt yoksa bir şey yapmaz.
+pub fn recording_add_track(track: &MediaStreamTrack) {
+    if track.kind() != "audio" {
+        return;
+    }
+    let id = track.id();
+    MIX.with(|m| {
+        let mut m = m.borrow_mut();
+        let Some(m) = m.as_mut().filter(|m| m.nodes.iter().all(|(n, _)| *n != id)) else { return };
+        let node = MediaStream::new_with_tracks(&js_sys::Array::of1(track)).and_then(|ms| m.ctx.create_media_stream_source(&ms));
+        if let Ok(node) = node {
+            if node.connect_with_audio_node(&m.dest).is_ok() {
+                m.nodes.push((id, node));
+            }
+        }
+    });
+}
+
+fn close_mix() {
+    if let Some(m) = MIX.with(|m| m.borrow_mut().take()) {
+        let _ = m.ctx.close();
     }
 }
 

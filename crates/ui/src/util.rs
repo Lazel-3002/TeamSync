@@ -42,32 +42,23 @@ pub fn safe_dom_id(prefix: &str, value: &str) -> String {
     format!("{prefix}{clean}")
 }
 
+const MAX_AVATAR_LEN: usize = 2 * 1024 * 1024;
+
+/// ÇİZİM için adres: P2P tanımlayıcısı (tsm:…) bu cihazdaki blob: adresine
+/// çözülür (içerik daha gelmediyse boş). Rastgele uzak adresler kabul edilmez.
 pub fn safe_avatar_url(v: &str) -> String {
-    if v.len() > 2 * 1024 * 1024 {
+    if v.len() > MAX_AVATAR_LEN {
         return String::new();
     }
-    let l = v.to_ascii_lowercase();
-    if l.starts_with("https://") {
-        return v.to_string();
-    }
-    if let Some(rest) = l.strip_prefix("data:image/") {
-        if rest.starts_with("svg+xml") {
-            return String::new();
-        }
-        let sub_end = rest.find(';').unwrap_or(0);
-        let sub = &rest[..sub_end];
-        if sub_end > 0
-            && sub.bytes().all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
-            && rest[sub_end..].starts_with(";base64,")
-        {
-            return v.to_string();
-        }
-    }
-    String::new()
+    crate::profile_media::src(v)
 }
 
-pub fn safe_avatar_opt(v: Option<&str>) -> Option<String> {
-    v.map(safe_avatar_url).filter(|s| !s.is_empty())
+/// SAKLANABİLİR değer (durum, arkadaş kaydı, oda eşi): çözülmez.
+pub fn safe_avatar_ref(v: &str) -> String {
+    if v.len() > MAX_AVATAR_LEN {
+        return String::new();
+    }
+    crate::profile_media::safe_ref(v)
 }
 
 pub fn safe_file_name(v: &str) -> String {
@@ -263,10 +254,9 @@ mod tests {
     use super::*;
     #[test]
     fn avatars() {
-        assert_eq!(safe_avatar_url("https://x/y.png"), "https://x/y.png");
-        assert_eq!(safe_avatar_url("data:image/png;base64,AAA"), "data:image/png;base64,AAA");
         assert_eq!(safe_avatar_url("data:image/svg+xml;base64,AAA"), "");
         assert_eq!(safe_avatar_url("http://x"), "");
+        assert_eq!(safe_avatar_ref(&"a".repeat(MAX_AVATAR_LEN + 1)), "");
         assert_eq!(to_base36(46655), "zzz");
     }
 }

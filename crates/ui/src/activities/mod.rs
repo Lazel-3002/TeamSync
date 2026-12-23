@@ -44,7 +44,8 @@ pub fn close_all_cards(leave_lobby: bool, except: Option<&str>) {
     if let Some(a) = dom::active_element().and_then(|a| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(a).ok()) {
         let _ = a.blur();
     }
-    for (_, id) in CARDS {
+    // Vampir kartı `active()` sırasında yok ama o da kapanmalı.
+    for id in CARDS.iter().map(|(_, id)| *id).chain(["vampire-card"]) {
         if Some(id) == except {
             continue;
         }
@@ -65,7 +66,51 @@ pub fn close_all_cards(leave_lobby: bool, except: Option<&str>) {
     if except != Some("uno-card") {
         uno::on_close_all();
     }
+    if except != Some("wb-card") {
+        whiteboard::set_joined(false);
+    }
+    if except != Some("lvs-card") {
+        lvs::pause_movie();
+    }
     dom::class_id("empty-state", "hidden", true);
+}
+
+/// Lobiye ait anket/çark/film/İsim-Şehir durumu sonraki lobiye ya da odaya
+/// taşınmasın.
+pub fn reset_lobby_activities() {
+    lvs::reset();
+    poll::reset(true);
+    wheel::reset();
+    name_city::reset();
+}
+
+/// Odadan çıkış: bütün kartlar ve etkinlik oturumları kapanır. Hiçbir şey
+/// yayınlamaz, lobi durumuna dokunmaz.
+pub fn reset_room() {
+    close_all_cards(false, None);
+    uno::close_local();
+    vampire::leave();
+    whiteboard::reset();
+    reset_lobby_activities();
+}
+
+/// Kapanan lobinin kendi ekranı da kapanır.
+pub fn on_dead_lobby(act: &str) {
+    match act {
+        "vampire" => vampire::leave(),
+        "uno" => uno::close_local(),
+        _ => {}
+    }
+}
+
+/// Lobi kuruculuğu bize geçti.
+pub fn take_host(act: &str) {
+    match act {
+        "poll" => poll::take_over(),
+        "vampire" => vampire::take_host(),
+        "namecity" => name_city::take_host(),
+        _ => {}
+    }
 }
 
 /// Opens an activity programmatically: the per-activity launch button
@@ -102,7 +147,10 @@ pub fn on_lobby_host(act: &str, host_id: &str) {
 
 pub fn on_leave_lobby(act: &str) {
     match act {
-        "uno" => rtc::broadcast(json!({ "type": "uno-leave" })),
+        "uno" => {
+            rtc::broadcast(json!({ "type": "uno-leave" }));
+            uno::close_local();
+        }
         "wt" => rtc::broadcast(json!({ "type": "wt-leave" })),
         "sb" => rtc::broadcast(json!({ "type": "sb-leave" })),
         "vampire" => vampire::leave(),
@@ -129,6 +177,7 @@ pub fn sync_lobby_joiner(act: &str, peer_id: &str) {
             }
         }
         "vampire" => vampire::sync_peer(peer_id),
+        "namecity" => name_city::sync_peer(peer_id),
         "lvs" => {
             if let Some(m) = lvs::state_msg(false) {
                 rtc::broadcast_to(peer_id, m);
@@ -143,7 +192,12 @@ pub fn sync_new_peer(peer_id: &str, dc: &RtcDataChannel) {
     let send = |m: Value| {
         rtc::dc_send(dc, &m);
     };
-    match active() {
+    let act = active();
+    // Lobideki etkinlik yalnız lobidekilere gider; yeni gelen katılınca alır.
+    if state::with(|s| s.active_lobby_id.is_some()) && !matches!(act, Some("uno" | "wb")) {
+        return;
+    }
+    match act {
         Some("wt") => {
             if let Some(vid) = watch_together::current_vid() {
                 send(json!({ "type": "wt-load", "vid": vid }));
@@ -235,9 +289,10 @@ fn simple_launch(act: &str) {
     open_simple(act);
 }
 
+/// Yayın yok: lobiden çıktıktan sonra gidiyor, yalnız lobi dışındakilerin
+/// kartlarını kapatıyordu.
 fn close_simple() {
     close_all_cards(true, None);
-    rtc::broadcast(json!({ "type": "activity_change", "activity": "none" }));
 }
 
 pub fn refresh_locale() {

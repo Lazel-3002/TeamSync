@@ -7,6 +7,7 @@ use super::me;
 use crate::{dom, state, storage};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
+use teamsync_core::callpeers::SeenPeople;
 use wasm_bindgen::JsCast;
 
 const MAX: usize = 200;
@@ -59,7 +60,7 @@ struct Session {
     title: String,
     start: f64,
     connected_at: f64,
-    seen: indexmap::IndexMap<String, PeerSeen>,
+    seen: SeenPeople,
 }
 
 #[derive(Default)]
@@ -145,24 +146,19 @@ pub fn expect(meta: Expect) {
     L.with(|l| l.borrow_mut().pending = Some((meta, dom::now())));
 }
 
-fn peers_now() -> Vec<PeerSeen> {
-    state::peers().into_iter().map(|(_, p)| { let p = p.borrow(); PeerSeen { fid: p.friend_id.clone(), name: p.name.clone() } }).collect()
-}
-
 fn sample() {
-    let now = peers_now();
+    let now: Vec<(String, Option<String>, String)> = state::peers()
+        .into_iter()
+        .map(|(id, p)| {
+            let p = p.borrow();
+            (id, p.friend_id.clone(), p.name.clone())
+        })
+        .collect();
     L.with(|l| {
         let mut l = l.borrow_mut();
         let Some(s) = l.session.as_mut() else { return };
-        for p in &now {
-            let k = p.fid.clone().unwrap_or_else(|| format!("n:{}", p.name));
-            match s.seen.get_mut(&k) {
-                Some(x) if !p.name.is_empty() => x.name = p.name.clone(),
-                Some(_) => {}
-                None => {
-                    s.seen.insert(k, p.clone());
-                }
-            }
+        for (id, fid, name) in &now {
+            s.seen.see(id, fid.as_deref(), name);
         }
         if !now.is_empty() && s.connected_at == 0.0 {
             s.connected_at = dom::now();
@@ -171,14 +167,13 @@ fn sample() {
 }
 
 fn begin() {
+    finish();
     let (room_id, joining, room_name) = state::with(|s| (s.room.clone(), s.is_joining, s.room_name.clone().unwrap_or_default()));
     let now = dom::now();
     let meta = L.with(|l| l.borrow_mut().pending.take()).filter(|(m, at)| now - at < 60_000.0 && (m.room_id.is_empty() || m.room_id == room_id)).map(|(m, _)| m);
-    let mut seen = indexmap::IndexMap::new();
-    if let Some(tg) = meta.as_ref().and_then(|m| m.target.clone()) {
-        if let Some(f) = tg.fid.clone() {
-            seen.insert(f, tg);
-        }
+    let mut seen = SeenPeople::default();
+    if let Some(tg) = meta.as_ref().and_then(|m| m.target.as_ref()) {
+        seen.set_target(tg.fid.as_deref().unwrap_or(""), &tg.name);
     }
     let s = Session {
         id: crate::util::uuid(),
@@ -196,7 +191,14 @@ fn begin() {
         std::mem::replace(&mut l.sampler, 0)
     });
     dom::clear_interval(old);
-    let id = dom::set_interval(3000, sample);
+    let id = dom::set_interval(3000, || {
+        // Yeni odaya geçiş yarıda kaldıysa bitiş olayı gelmez; görüşme burada kapanır.
+        if state::with(|s| s.room.is_empty() && !s.room_hopping) {
+            finish();
+        } else {
+            sample();
+        }
+    });
     L.with(|l| l.borrow_mut().sampler = id);
     dom::set_timeout(800, sample);
 }
@@ -212,8 +214,7 @@ fn finish() {
     });
     dom::clear_interval(sampler);
     let Some(s) = s else { return };
-    let me = me();
-    let peers: Vec<PeerSeen> = s.seen.into_values().filter(|p| p.fid.as_deref() != Some(me.as_str())).take(12).collect();
+    let peers: Vec<PeerSeen> = s.seen.finish(&me(), s.kind == "direct").into_iter().map(|p| PeerSeen { fid: p.fid, name: p.name }).collect();
     add(Entry {
         id: s.id,
         kind: s.kind,
@@ -226,6 +227,20 @@ fn finish() {
         answered: Some(s.connected_at > 0.0),
         peers,
     });
+}
+
+/// Süren kayıt yazılmadan bırakılır: iki taraf aynı anda arayınca terk edilen kendi
+/// odam ayrı bir "cevapsız" arama değildir.
+pub fn discard(room_id: &str) {
+    let sampler = L.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.session.as_ref().is_none_or(|s| s.room_id != room_id) {
+            return 0;
+        }
+        l.session = None;
+        std::mem::replace(&mut l.sampler, 0)
+    });
+    dom::clear_interval(sampler);
 }
 
 /// Missed incoming calls not yet seen on the Calls page (rail badge).
@@ -250,9 +265,15 @@ pub fn mark_seen() {
 pub fn init() {
     dom::on_el(dom::document().as_ref(), "ts:call", |e| {
         let active = e.dyn_ref::<web_sys::CustomEvent>().and_then(|c| crate::js::get_bool(&c.detail(), "active")).unwrap_or(false);
+        // Anahtar yenilenince grup araması / ses kanalı yeni odaya geçer: bu tek
+        // bir görüşmedir, iki kayda bölünmesin.
+        let (hopping, room) = state::with(|s| (s.room_hopping, s.room.clone()));
         if active {
-            begin();
-        } else {
+            let same = hopping && L.with(|l| l.borrow_mut().session.as_mut().map(|s| if !room.is_empty() { s.room_id = room }).is_some());
+            if !same {
+                begin();
+            }
+        } else if !hopping {
             finish();
         }
     });

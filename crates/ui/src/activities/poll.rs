@@ -233,6 +233,7 @@ fn render() {
             },
         );
         let disabled = p.ended || (!p.allow_change && my.is_some());
+        let check = crate::shell::ui::icon_stroke("check", 12, 3.0);
         let opts: String = p
             .options
             .iter()
@@ -242,13 +243,13 @@ fn render() {
                 let pct = if total > 0 { (n as f64 / total as f64 * 100.0).round() as u32 } else { 0 };
                 let mine = my == Some(i);
                 format!(
-                    r#"<button type="button" class="poll-opt{}" data-poll-choice="{i}" style="--poll-option-color:{};--poll-percent:{pct}%" role="radio" aria-checked="{mine}"{}><span class="poll-bar"></span><span class="poll-opt-letter">{}</span><span class="poll-opt-copy"><strong data-i18n-ignore="true">{}</strong><small>{}</small></span><span class="poll-opt-metric"><strong>{pct}</strong><span>%</span><span class="poll-check">✓</span></span></button>"#,
+                    r#"<button type="button" class="poll-opt{}" data-poll-choice="{i}" style="--poll-option-color:{};--poll-percent:{pct}%" role="radio" aria-checked="{mine}"{}><span class="poll-bar"></span><span class="poll-opt-letter">{}</span><span class="poll-opt-copy"><strong data-i18n-ignore="true">{}</strong><small>{}</small></span><span class="poll-opt-metric"><strong>{pct}</strong><span>%</span><span class="poll-check">{check}</span></span></button>"#,
                     if mine { " voted" } else { "" },
                     COLORS[i],
                     if disabled { " disabled" } else { "" },
                     letter(i),
                     dom::esc(o),
-                    if mine { "✓ Senin oyun".to_string() } else { format!("{n} oy") }
+                    if mine { "Senin oyun".to_string() } else { format!("{n} oy") }
                 )
             })
             .collect();
@@ -421,7 +422,15 @@ fn handle_end(d: &Value) {
     }
 }
 
-fn reset(clear_builder: bool) {
+/// Lobi kuruculuğu devralınınca anketi bitirme/yenileme düğmeleri de gelsin.
+pub fn take_over() {
+    let ok = P.with(|p| p.borrow_mut().as_mut().map(|p| p.is_host = true).is_some());
+    if ok {
+        sync_host_controls();
+    }
+}
+
+pub fn reset(clear_builder: bool) {
     P.with(|p| *p.borrow_mut() = None);
     dom::class_id("poll-view", "hidden", true);
     dom::class_id("poll-setup", "hidden", false);
@@ -523,11 +532,13 @@ pub fn init() {
         let Some(payload) = P.with(|p| p.borrow().as_ref().filter(|p| !p.ended && p.is_host).map(|p| json!({ "type": "poll_end", "pollId": p.id, "voters": p.voters }))) else { return };
         rtc::broadcast(payload.clone());
         handle_end(&payload);
+        crate::lobbies::mark_waiting();
     });
     dom::on_click("poll-new", |_| {
         let Some(id) = P.with(|p| p.borrow().as_ref().filter(|p| p.is_host).map(|p| p.id.clone())) else { return };
         rtc::broadcast(json!({ "type": "poll_reset", "pollId": id }));
         reset(true);
+        crate::lobbies::mark_waiting();
     });
     refresh_editor();
 }

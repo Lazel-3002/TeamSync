@@ -437,6 +437,45 @@ pub fn match_processes(
     candidates.into_iter().next()
 }
 
+/// A game the user hides from others. Stored with its name so that the
+/// settings can list it after it was uninstalled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HiddenGame {
+    pub id: String,
+    pub name: String,
+    pub steam_app_id: u64,
+}
+
+/// Reads both formats of `hidden` in activity.json: a list of ids (up to
+/// 1.0.19) and a list of `{id, name, steamAppId}`.
+pub fn normalize_hidden_list(raw: &serde_json::Value, limit: usize) -> Vec<HiddenGame> {
+    let mut out: Vec<HiddenGame> = Vec::new();
+    for item in raw.as_array().into_iter().flatten() {
+        let Some(id) = item.as_str().or_else(|| item["id"].as_str()).map(str::trim) else { continue };
+        if id.is_empty() || id.chars().count() > 200 || out.iter().any(|h| h.id == id) {
+            continue;
+        }
+        let name = item["name"].as_str().unwrap_or("").replace(['\r', '\n'], " ").trim().chars().take(80).collect();
+        out.push(HiddenGame { id: id.to_string(), name, steam_app_id: item["steamAppId"].as_u64().unwrap_or(0) });
+    }
+    out.truncate(limit);
+    out
+}
+
+/// Name and Steam appid of a game id: games added by hand, then the exe index.
+pub fn resolve_game_name(id: &str, index: &HashMap<String, Game>, custom: &[CustomGame]) -> Option<(String, u64)> {
+    if let Some(cid) = id.strip_prefix("custom:") {
+        return custom.iter().find(|c| c.id == cid).map(|c| (c.name.clone(), c.steam));
+    }
+    if let Some(g) = index.values().find(|g| g.id == id) {
+        return Some((g.name.clone(), g.steam_app_id));
+    }
+    // An uninstalled Steam game: the known-games list may have the same appid.
+    let sid: u64 = id.strip_prefix("steam:")?.parse().ok()?;
+    index.values().find(|g| g.steam_app_id == sid).map(|g| (g.name.clone(), sid))
+}
+
 pub fn is_valid_exe_name(s: &str) -> bool {
     let len = s.chars().count();
     if !(5..=104).contains(&len) || !s.to_lowercase().ends_with(".exe") {
@@ -517,6 +556,30 @@ mod tests {
         let stay = match_processes(&procs, &index, &[], 0, Some("known:liarsbar")).unwrap();
         assert_eq!(stay.game.id, "known:liarsbar");
         assert!(match_processes(&[Process { exe: "chrome.exe".into(), pid: 1 }], &index, &[], 0, None).is_none());
+    }
+
+    #[test]
+    fn hidden_games() {
+        use serde_json::json;
+        let long = "x".repeat(201);
+        let list = normalize_hidden_list(
+            &json!(["steam:730", " custom:x.exe ", { "id": "steam:730", "name": "twice" }, { "id": "epic:a", "name": " A\nB ", "steamAppId": 5 }, 7, null, "", long, { "id": "e", "steamAppId": -1 }]),
+            500,
+        );
+        let ids: Vec<&str> = list.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, ["steam:730", "custom:x.exe", "epic:a", "e"]);
+        assert_eq!(list[2], HiddenGame { id: "epic:a".into(), name: "A B".into(), steam_app_id: 5 });
+        assert_eq!(list[3].steam_app_id, 0);
+        assert!(normalize_hidden_list(&json!({ "a": 1 }), 5).is_empty());
+        assert_eq!(normalize_hidden_list(&serde_json::to_value(&list).unwrap(), 2), list[..2]);
+
+        let custom = [CustomGame { id: "x.exe".into(), exe: "x.exe".into(), name: "Mine".into(), path: String::new(), steam: 0 }];
+        let known = [KnownGame { id: "cs2".into(), name: "CS 2".into(), exe: vec!["cs2.exe".into()], steam: 730 }];
+        let index = build_exe_index(IndexInput { known: &known, custom: &custom, ..Default::default() });
+        assert_eq!(resolve_game_name("custom:x.exe", &index, &custom), Some(("Mine".into(), 0)));
+        assert_eq!(resolve_game_name("custom:y.exe", &index, &custom), None);
+        assert_eq!(resolve_game_name("steam:730", &index, &custom), Some(("CS 2".into(), 730)));
+        assert_eq!(resolve_game_name("steam:1", &index, &custom), None);
     }
 
     #[test]

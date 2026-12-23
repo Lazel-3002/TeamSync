@@ -264,6 +264,16 @@ fn emit(ty: &str, payload: Value) {
 fn players_for_start() -> Vec<Player> {
     let me = my_id();
     let mut list = vec![Player { id: me.clone(), name: my_name() }];
+    // Lobideyken yalnız lobinin oyuncuları; odadaki diğerleri oyunu bekletmesin.
+    if let Some(lobby) = crate::lobbies::active_lobby() {
+        for p in lobby["players"].as_array().into_iter().flatten() {
+            let Some(pid) = p["id"].as_str().filter(|i| *i != me) else { continue };
+            let known = state::peer(pid).map(|p| p.borrow().name.clone()).filter(|n| !n.is_empty());
+            let name = known.or_else(|| p["name"].as_str().filter(|n| !n.is_empty()).map(str::to_string)).unwrap_or_else(|| "Oyuncu".into());
+            list.push(Player { id: pid.into(), name });
+        }
+        return list;
+    }
     for (pid, p) in state::peers() {
         if pid != me {
             let name = p.borrow().name.clone();
@@ -385,6 +395,7 @@ fn next_round() {
         challenges: IndexMap::new(),
         duplicates: IndexMap::new(),
         round_scores: IndexMap::new(),
+        players: players_for_start(),
         ..g
     };
     emit("namecity-next", json!({ "game": next }));
@@ -443,7 +454,7 @@ fn esc(s: &str) -> String {
 fn header(g: &Game) -> String {
     let cname = with_catalog(&g.language, |c| c.name.to_uppercase());
     format!(
-        r#"<header class="namecity-header"><button id="nc-close-top" class="namecity-exit" type="button">{}</button><div><span class="namecity-kicker">TEAMSYNC · {}</span><h2>{}</h2><p>{}</p></div><div class="namecity-players">{}</div></header>"#,
+        r#"<header class="namecity-header"><button id="nc-close-top" class="namecity-exit" type="button">{}</button><div><span class="namecity-kicker">KANKORD · {}</span><h2>{}</h2><p>{}</p></div><div class="namecity-players">{}</div></header>"#,
         esc(&text("exit", &[])),
         esc(&cname),
         esc(&text("title", &[])),
@@ -614,8 +625,31 @@ pub fn open(announce: bool) {
 
 fn close() {
     super::close_all_cards(true, None);
-    rtc::broadcast(json!({ "type": "activity_change", "activity": "none" }));
     NC.with(|n| *n.borrow_mut() = Nc::default());
+}
+
+/// Süren oyun sonraki lobiye taşınmasın.
+pub fn reset() {
+    let had = NC.with(|n| std::mem::take(&mut *n.borrow_mut()).game.is_some());
+    if had {
+        render();
+    }
+}
+
+/// Geç katılan süren oyunu görsün (eski sürümler de `namecity-start` anlar).
+pub fn sync_peer(peer_id: &str) {
+    if let Some(g) = game() {
+        rtc::broadcast_to(peer_id, json!({ "type": "namecity-start", "game": g }));
+    }
+}
+
+/// Lobi kuruculuğu bize geçti: turları artık biz ilerletiriz.
+pub fn take_host() {
+    let me = my_id();
+    let changed = NC.with(|n| n.borrow_mut().game.as_mut().is_some_and(|g| std::mem::replace(&mut g.host_id, me.clone()) != me));
+    if changed {
+        render();
+    }
 }
 
 pub fn handle_message(msg: &Value) {

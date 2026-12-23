@@ -1,0 +1,6 @@
+# web-sys'te bu türlerin `clone()`u JavaScript'in kopyalama işlevidir: yeni parçalı
+# ikinci bir akış doğar, asıl mikrofon hiç kapanmaz. `Clone::clone(&x)` kullanın.
+disallowed-methods = [
+  { path = "web_sys::MediaStream::clone", reason = "copies the tracks; use Clone::clone(&x)" },
+  { path = "web_sys::MediaStreamTrack::clone", reason = "creates a second track; use Clone::clone(&x)" },
+]

@@ -6,7 +6,7 @@
 //! (`remote_input`). Request flow and "offer control" flow both end in
 //! `grant_control_to`.
 
-use crate::i18n::t;
+use crate::i18n::{t, tv};
 use crate::{bridge, dom, rtc, state, toast, users, volume};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
@@ -51,10 +51,6 @@ fn controlled_by() -> Option<String> {
     state::with(|s| s.controlled_by.clone())
 }
 
-fn peer_display(id: &str) -> String {
-    state::peer(id).map(|p| volume::display_name(id, &p.borrow().name)).unwrap_or_default()
-}
-
 // ------------------------------------------------------------- requests
 
 pub fn request_control(peer_id: &str) -> bool {
@@ -67,9 +63,38 @@ pub fn request_control(peer_id: &str) -> bool {
         toast::warn(&t("toast.controlReqNeedsShare"));
         return false;
     }
+    if !channel_open(peer_id) {
+        return false;
+    }
     rtc::broadcast_to(peer_id, json!({ "type": "ctrl-req", "reqId": format!("req-{}", dom::now() as i64) }));
     toast::info(&t("toast.controlReqSent"));
     true
+}
+
+/// Denetim paketleri yalnız eşin kendi veri kanalından gider; kanal kapalıyken
+/// istek sessizce kaybolurdu.
+fn channel_open(peer_id: &str) -> bool {
+    let open = rtc::dc_open(peer_id);
+    if !open {
+        toast::warn(&t("toast.controlNoChannel"));
+    }
+    open
+}
+
+/// Yeni bir denetim oturumunun önündeki engel (`ctrl-res` reddinin nedeni).
+fn session_refusal() -> Option<&'static str> {
+    let (sharing, controlled) = state::with(|s| (s.is_sharing, s.controlled_by.is_some()));
+    if !sharing {
+        Some("not-sharing")
+    } else if controlled {
+        Some("busy")
+    } else if !crate::screen::shares_whole_screen() {
+        // Fare konumu ekranın tamamına uygulanır: tek pencere paylaşılırken
+        // tıklamalar o pencerenin dışına düşerdi.
+        Some("window")
+    } else {
+        None
+    }
 }
 
 fn reject_request(peer_id: &str, req_id: &Value, reason: &str) {
@@ -87,18 +112,17 @@ fn restart_bar(id: &str) {
 }
 
 /// Incoming request: a corner card (not a blocking modal); auto-deny in 30 s.
-fn show_control_modal(peer_id: &str, name: &str, req_id: &Value) -> bool {
-    let (sharing, busy) = state::with(|s| (s.is_sharing, s.controlled_by.is_some() || s.pending_control_req.is_some()));
-    if !sharing {
-        reject_request(peer_id, req_id, "not-sharing");
-        return false;
-    }
-    if busy {
-        reject_request(peer_id, req_id, "busy");
-        return false;
+fn show_control_modal(peer_id: &str, name: &str, req_id: &Value) {
+    let pending = state::with(|s| s.pending_control_req.is_some());
+    if let Some(reason) = session_refusal().or_else(|| pending.then_some("busy")) {
+        reject_request(peer_id, req_id, reason);
+        if reason == "window" {
+            toast::info(&tv("toast.controlReqWhileWindow", &[("name", &name)]));
+        }
+        return;
     }
     state::with_mut(|s| s.pending_control_req = Some(json!({ "peerId": peer_id, "reqId": req_id })));
-    dom::set_text_id("ctrl-text", &format!("{name} bilgisayarınızı kontrol etmek istiyor."));
+    dom::set_text_id("ctrl-text", &tv("control.requestText", &[("name", &name)]));
     dom::class_id("ctrl-modal", "hidden", false);
     restart_bar("ctrl-timer-bar");
     REQ_TIMER.with(|tm| {
@@ -110,13 +134,20 @@ fn show_control_modal(peer_id: &str, name: &str, req_id: &Value) -> bool {
             close_ctrl_modal();
         })
     });
-    true
 }
 
 pub fn close_ctrl_modal() {
     REQ_TIMER.with(|t| t.clear());
     dom::class_id("ctrl-modal", "hidden", true);
     state::with_mut(|s| s.pending_control_req = None);
+}
+
+/// Eş odadan ayrıldı: bekleyen isteğinin kartı kapanır; açık kalsa "Kabul"
+/// olmayan birine denetim verirdi.
+pub fn drop_request_of(peer_id: &str) {
+    if state::with(|s| s.pending_control_req.as_ref().is_some_and(|r| r["peerId"] == peer_id)) {
+        close_ctrl_modal();
+    }
 }
 
 /// The single place a control session starts on the host side.
@@ -151,6 +182,13 @@ pub fn offer_control(peer_id: &str) -> bool {
         toast::warn(&t("toast.controlOfferPending"));
         return false;
     }
+    if !crate::screen::shares_whole_screen() {
+        toast::warn(&t("toast.controlNeedsFullScreen"));
+        return false;
+    }
+    if !channel_open(peer_id) {
+        return false;
+    }
     let req_id = format!("offer-{}", dom::now() as i64);
     state::with_mut(|s| s.pending_control_offer = Some((peer_id.to_string(), req_id.clone())));
     rtc::broadcast_to(peer_id, json!({ "type": "ctrl-offer", "reqId": req_id }));
@@ -180,7 +218,7 @@ fn show_control_offer_note(peer_id: &str, name: &str, req_id: &str) -> bool {
         return false;
     }
     state::with_mut(|s| s.incoming_control_offer = Some((peer_id.to_string(), req_id.to_string())));
-    dom::set_text_id("ctrl-offer-text", &format!("{name} size kendi bilgisayarının denetimini vermek istiyor."));
+    dom::set_text_id("ctrl-offer-text", &tv("control.offerText", &[("name", &name)]));
     dom::class_id("ctrl-offer-modal", "hidden", false);
     restart_bar("ctrl-offer-timer-bar");
     OFFER_NOTE_TIMER.with(|tm| {
@@ -203,12 +241,9 @@ pub fn close_ctrl_offer_note() {
 
 fn update_host_control_pill() {
     let Some(by) = controlled_by() else { return };
-    let name = state::peer(&by).map(|p| volume::display_name(&by, &p.borrow().name)).unwrap_or_else(|| "Diğer kullanıcı".into());
+    let name = state::peer(&by).map(|p| volume::display_name(&by, &p.borrow().name)).unwrap_or_else(|| t("control.otherUser"));
     let remote = state::with(|s| s.control_owner == "remote");
-    dom::set_text_id(
-        "ctrl-pill-text",
-        &if remote { format!("{name} kontrol ediyor — tıklayarak geri alın") } else { format!("Kontrol sizde — {name} siyah imleçle izliyor") },
-    );
+    dom::set_text_id("ctrl-pill-text", &tv(if remote { "control.pillRemote" } else { "control.pillHost" }, &[("name", &name)]));
 }
 
 async fn set_host_control_owner(owner: &str, peer_id: &str, notify: bool) {
@@ -236,6 +271,19 @@ pub fn stop_being_controlled(notify: bool) {
     });
     bridge::set_remote_control(false);
     dom::class_id("ctrl-active-pill", "hidden", true);
+}
+
+/// Onaylanan istek ya da teklif: engel yoksa oturum başlar.
+fn answer_with_session(peer_id: &str, req_id: &Value) {
+    match session_refusal() {
+        Some(reason) => {
+            reject_request(peer_id, req_id, reason);
+            if reason == "window" {
+                toast::warn(&t("toast.controlNeedsFullScreen"));
+            }
+        }
+        None => grant_control_to(peer_id, req_id),
+    }
 }
 
 /// Screen share ended: pending requests/offers and the session drop too.
@@ -279,9 +327,16 @@ fn remote_wrap() -> Option<HtmlElement> {
     remote_vid().and_then(|v| dom::closest_el(&v, ".rwrap"))
 }
 
-fn safe_cursor_avatar(v: &str) -> Option<&str> {
-    let l = v.to_ascii_lowercase();
-    (v.len() <= 2_000_000 && (l.starts_with("http://") || l.starts_with("https://") || l.starts_with("data:image/"))).then_some(v)
+fn safe_cursor_avatar(v: &str) -> Option<String> {
+    if v.len() > 2_000_000 {
+        return None;
+    }
+    // Kendi resmim P2P tanımlayıcısıysa çizilebilir adresine çözülür.
+    if crate::profile_media::is_ref(v) {
+        return Some(crate::util::safe_avatar_url(v)).filter(|u| !u.is_empty());
+    }
+    let head = v.chars().take(11).collect::<String>().to_ascii_lowercase();
+    (head.starts_with("http://") || head.starts_with("https://") || head.starts_with("data:image/")).then(|| v.to_string())
 }
 
 fn set_authorized_cursor_profile(name: &str, avatar: Option<&str>) {
@@ -289,7 +344,7 @@ fn set_authorized_cursor_profile(name: &str, avatar: Option<&str>) {
     dom::set_text_id("remote-pointer-avatar-fallback", &initial);
     if let Some(img) = dom::by_id_as::<HtmlImageElement>("remote-pointer-avatar") {
         match avatar.and_then(safe_cursor_avatar) {
-            Some(a) => img.set_src(a),
+            Some(a) => img.set_src(&a),
             None => {
                 let _ = img.remove_attribute("src");
             }
@@ -303,17 +358,13 @@ fn send_ctrl_event(ev: Value) {
     }
 }
 
-fn set_remote_pointer_active(active: bool) {
-    let has_session = active_host().is_some();
-    let next = active && has_session;
-    let (was, last, buttons, keys) = V.with(|v| {
+/// Uzakta basılı kalan düğme ve tuşları bırakır.
+fn release_remote_pressed_input() {
+    let (active, last, buttons, keys) = V.with(|v| {
         let mut v = v.borrow_mut();
-        let r = (v.pointer_active, v.last_point, std::mem::take(&mut v.pressed_buttons), std::mem::take(&mut v.pressed_keys));
-        v.pointer_active = next;
-        r
+        (v.pointer_active, v.last_point, std::mem::take(&mut v.pressed_buttons), std::mem::take(&mut v.pressed_keys))
     });
-    // Leaving control releases whatever was still held down remotely.
-    if was && !next && has_session {
+    if active && active_host().is_some() {
         if let Some(p) = last {
             for b in buttons {
                 send_ctrl_event(json!({ "type": "mouseup", "x": p.x, "y": p.y, "button": b }));
@@ -323,16 +374,26 @@ fn set_remote_pointer_active(active: bool) {
             send_ctrl_event(json!({ "type": "keyup", "key": k }));
         }
     }
+}
+
+fn set_remote_pointer_active(active: bool) {
+    let next = active && active_host().is_some();
+    if !next {
+        release_remote_pressed_input();
+    }
+    V.with(|v| {
+        let mut v = v.borrow_mut();
+        v.pointer_active = next;
+        v.pressed_buttons.clear();
+        v.pressed_keys.clear();
+    });
     dom::class_id("remote-pointer", "active", next);
     dom::class_id("remote-control-state", "active", next);
-    dom::set_text_id("remote-control-state-text", if next { "Kontrol sizde — bırakmak için ESC" } else { "İzleme modu — kontrol için tıklayın" });
+    // İzleme metinlerinin çevirisi tüm dillerde sözlükte (legacy) var.
+    dom::set_text_id("remote-control-state-text", &if next { t("control.stateActive") } else { "İzleme modu — kontrol için tıklayın".into() });
     dom::set_text_id(
         "remote-control-help",
-        if next {
-            "Beyaz imleç uzaktaki bilgisayarı kontrol ediyor. İzleme moduna dönmek için ESC."
-        } else {
-            "Siyah imleci hareket ettirin. Kontrolü almak için ekrana tıklayın; bırakmak için ESC."
-        },
+        &if next { t("control.helpActive") } else { "Siyah imleci hareket ettirin. Kontrolü almak için ekrana tıklayın; bırakmak için ESC.".into() },
     );
 }
 
@@ -431,13 +492,9 @@ pub fn bind() {
     dom::on_click("ctrl-accept", |_| {
         if let Some(r) = state::with(|s| s.pending_control_req.clone()) {
             let pid = r["peerId"].as_str().unwrap_or("").to_string();
-            let (sharing, controlled) = state::with(|s| (s.is_sharing, s.controlled_by.is_some()));
-            if !sharing {
-                reject_request(&pid, &r["reqId"], "not-sharing");
-            } else if controlled {
-                reject_request(&pid, &r["reqId"], "busy");
-            } else {
-                grant_control_to(&pid, &r["reqId"]);
+            // İsteyen bu arada ayrıldıysa hayalet bir kimliğe denetim verilmez.
+            if state::peer(&pid).is_some() {
+                answer_with_session(&pid, &r["reqId"]);
             }
         }
         close_ctrl_modal();
@@ -478,6 +535,10 @@ pub fn bind() {
         update_host_control_pill();
         rtc::broadcast_to(&by, json!({ "type": "ctrl-owner", "owner": "host", "hostPoint": data.get("hostPoint").cloned().unwrap_or(Value::Null) }));
     });
+
+    // Odak kaybolunca (Alt+Tab, bildirim) bırakma olayı buraya hiç gelmez;
+    // uzaktaki bilgisayarda Alt / Ctrl / fare düğmesi basılı kalırdı.
+    dom::on_el(dom::window().as_ref(), "blur", |_| release_remote_pressed_input());
 
     if let Some(img) = dom::by_id("remote-pointer-avatar") {
         let i2 = img.clone();
@@ -601,16 +662,7 @@ pub fn handle_message(peer_id: &str, peer_name: &str, ty: &str, msg: &Value) {
     let shown = volume::display_name(peer_id, peer_name);
     let req_id = msg.get("reqId").cloned().unwrap_or(Value::Null);
     match ty {
-        "ctrl-req" => {
-            let (sharing, busy) = state::with(|s| (s.is_sharing, s.controlled_by.is_some() || s.pending_control_req.is_some()));
-            if !sharing {
-                reject_request(peer_id, &req_id, "not-sharing");
-            } else if busy {
-                reject_request(peer_id, &req_id, "busy");
-            } else {
-                show_control_modal(peer_id, &shown, &req_id);
-            }
-        }
+        "ctrl-req" => show_control_modal(peer_id, &shown, &req_id),
         "ctrl-res" => {
             if msg["accepted"].as_bool().unwrap_or(false) {
                 let Some(p) = state::peer(peer_id) else { return };
@@ -627,7 +679,7 @@ pub fn handle_message(peer_id: &str, peer_name: &str, ty: &str, msg: &Value) {
                 set_host_passive_pointer(None, false);
                 let (name, avatar) = state::with(|s| (s.my_name.clone(), s.my_avatar.clone()));
                 set_authorized_cursor_profile(&name, avatar.as_deref());
-                dom::set_text_id("remote-name", &format!("{shown} Masaüstü"));
+                dom::set_text_id("remote-name", &tv("control.desktopOf", &[("name", &shown)]));
                 dom::class_id("remote-modal", "hidden", false);
                 let src = p.borrow().video_el.as_ref().and_then(|v| v.src_object());
                 if let (Some(src), Some(rv)) = (src, remote_vid()) {
@@ -638,6 +690,7 @@ pub fn handle_message(peer_id: &str, peer_name: &str, ty: &str, msg: &Value) {
                 let key = match msg["reason"].as_str() {
                     Some("not-sharing") => "toast.controlReqFailedNoShare",
                     Some("busy") => "toast.controlReqFailedBusy",
+                    Some("window") => "toast.controlReqFailedWindow",
                     _ => "toast.controlReqRejected",
                 };
                 toast::warn(&t(key));
@@ -709,15 +762,8 @@ pub fn handle_message(peer_id: &str, peer_name: &str, ty: &str, msg: &Value) {
                 toast::warn(&t(if msg["reason"] == "busy" { "toast.controlOfferBusy" } else { "toast.controlOfferRejected" }));
                 return;
             }
-            let (sharing, controlled) = state::with(|s| (s.is_sharing, s.controlled_by.is_some()));
-            if !sharing {
-                reject_request(peer_id, &req_id, "not-sharing");
-            } else if controlled {
-                reject_request(peer_id, &req_id, "busy");
-            } else {
-                // Same ctrl-res path as the request flow: no parallel system.
-                grant_control_to(peer_id, &req_id);
-            }
+            // Same ctrl-res path as the request flow: no parallel system.
+            answer_with_session(peer_id, &req_id);
         }
         "ctrl-event" => {
             // The host validates against controlled_by (not active_control).
@@ -727,5 +773,4 @@ pub fn handle_message(peer_id: &str, peer_name: &str, ty: &str, msg: &Value) {
         }
         _ => {}
     }
-    let _ = peer_display;
 }

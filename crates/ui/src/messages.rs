@@ -3,7 +3,7 @@
 //! are de-duplicated by `_mid`.
 
 use crate::i18n::t;
-use crate::moderation::can_moderate_target;
+use crate::moderation::{self, can_moderate_target};
 use crate::{chat, dom, rtc, state, toast, users, util, video, volume};
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -17,6 +17,26 @@ const ACTIVITY_TYPES: &[&str] = &[
     "activity_change", "poll_start", "poll_vote", "poll_end", "poll_reset", "lvs_sync", "wheel_items", "wheel_ready", "wheel_reset", "wheel_spin",
     "wheel_result_close",
 ];
+
+/// Mesajın geldiği yol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Via {
+    Dc,
+    Mqtt,
+}
+
+// Yetki taşıyan komutlar yalnızca o eşin kendi veri kanalından kabul edilir:
+// MQTT'deki gönderen kimliği gönderenin kendi beyanıdır, oda kimliğini bilen
+// biri kurucu kılığında atma/yasaklama/susturma ya da uzaktan klavye-fare
+// olayı gönderebiliyordu. Her mesaj iki yoldan da gittiği için işlev kaybı olmaz.
+const DC_ONLY_TYPES: &[&str] = &[
+    "kick_peer", "ban_peer", "force_mute", "force_unmute", "set_moderator", "transfer_ownership", "founder_settings_update", "set_bitrate", "chat_ban",
+    "founder_claim", "conn_score", "peer_leave",
+];
+
+fn requires_data_channel(ty: &str) -> bool {
+    DC_ONLY_TYPES.contains(&ty) || ty.starts_with("ctrl-")
+}
 
 pub fn is_activity_msg(t: &str) -> bool {
     ["wt-", "uno-", "vv-", "sb-", "namecity-"].iter().any(|p| t.starts_with(p)) || ACTIVITY_TYPES.contains(&t)
@@ -57,12 +77,21 @@ fn ping_class(ms: f64) -> &'static str {
     }
 }
 
-pub fn handle_data_message(peer_id: &str, msg: Value) {
+pub fn handle_data_message(peer_id: &str, msg: Value, via: Via) {
     if !util::is_valid_peer_id(peer_id) || !msg.is_object() {
         return;
     }
     let ty = s(&msg, "type").to_string();
     if ty.is_empty() || ty.len() > 64 {
+        return;
+    }
+    if via == Via::Dc {
+        if let Some(p) = state::peer(peer_id) {
+            p.borrow_mut().last_dc_at = dom::now();
+        }
+    } else if requires_data_channel(&ty) {
+        // `_mid` ayıklamasından ÖNCE: yoksa önce gelen MQTT kopyası düşürülüp
+        // gerçek kanal kopyası "tekrar" sayılırdı.
         return;
     }
     if let Some(mid) = msg.get("_mid") {
@@ -182,13 +211,13 @@ async fn on_chat(peer_id: &str, name: &str, msg: &Value) {
     let mut violation = msg["sfwViolation"].as_bool().unwrap_or(false);
     let text = if msg["type"] == "chat-enc" {
         let Some(key) = state::with(|s| s.crypto_key) else {
-            chat::append_chat(peer_id, name, "🔒 [Kilitli Mesaj]", false);
+            chat::append_chat(peer_id, name, "[Kilitli Mesaj]", false);
             return;
         };
         match crate::crypto::decrypt_msg(&msg["data"], &key) {
             Some(d) => d,
             None => {
-                chat::append_chat(peer_id, name, "🔒 [Şifre Çözülemedi]", false);
+                chat::append_chat(peer_id, name, "[Şifre Çözülemedi]", false);
                 return;
             }
         }
@@ -216,6 +245,29 @@ fn handle_room_control(peer_id: &str, ty: &str, msg: &Value) -> bool {
     let my_id = state::my_id();
     let target = s(msg, "targetId").to_string();
     match ty {
+        // Birebir aramada karşı taraf kapattı.
+        "call_end" => {
+            let fid = state::peer(peer_id).and_then(|p| p.borrow().friend_id.clone());
+            crate::teams::direct_call::on_remote_end(msg["roomId"].as_str(), peer_id, fid.as_deref());
+            true
+        }
+        // Karşı taraf odadan çıktığını söyledi: zaman aşımı beklenmez.
+        "peer_leave" => {
+            rtc::on_peer_leave(peer_id);
+            true
+        }
+        "founder_claim" => {
+            moderation::on_founder_claim(peer_id, msg);
+            true
+        }
+        "conn_score" => {
+            moderation::on_conn_score(peer_id, msg);
+            true
+        }
+        "transfer_ownership" => {
+            moderation::on_transfer(peer_id, msg);
+            true
+        }
         "founder_settings_update" => {
             // Server-wide settings are accepted only from the real founder.
             if !from_founder {
@@ -241,13 +293,11 @@ fn handle_room_control(peer_id: &str, ty: &str, msg: &Value) -> bool {
                 }
                 sfw
             });
+            if let Some(on) = msg["autoHost"].as_bool() {
+                moderation::apply_auto_host(on);
+            }
             if sfw_on == Some(true) {
-                let (name, locked) = state::with(|s| (s.room_name.clone(), s.crypto_key.is_some()));
-                if let Some(n) = name.filter(|n| !n.is_empty()) {
-                    let c = teamsync_core::filter::censor(&n);
-                    dom::set_text_id("room-title", &format!("# {c}{}", if locked { " 🔒" } else { "" }));
-                    state::with_mut(|s| s.room_name = Some(c));
-                }
+                crate::room::censor_room_title();
                 chat::load_ai_filter();
             }
             true
@@ -373,33 +423,6 @@ fn handle_room_control(peer_id: &str, ty: &str, msg: &Value) -> bool {
                 } else {
                     toast::info(&t("toast.moderatorRevoked"));
                 }
-            }
-            true
-        }
-        "transfer_ownership" => {
-            if !from_founder {
-                return true;
-            }
-            state::with_mut(|s| {
-                s.founder_id = Some(target.clone());
-                s.moderators.remove(&target);
-            });
-            if target == my_id {
-                let was_muted = state::with_mut(|s| {
-                    s.is_room_founder = true;
-                    s.server_muted_ids.remove(&my_id);
-                    std::mem::replace(&mut s.server_muted, false)
-                });
-                if was_muted {
-                    crate::mic::apply_mic_state();
-                }
-                users::update_founder_menu_visibility();
-                toast::ok(&t("toast.becameOwner"));
-            }
-            users::refresh_user_role_badge(&target);
-            let from = s(msg, "fromId");
-            if !from.is_empty() {
-                users::refresh_user_role_badge(from);
             }
             true
         }

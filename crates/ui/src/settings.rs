@@ -18,7 +18,10 @@ pub const USER_MIC_VOLUME_KEY: &str = "teamsync_mic_volume";
 pub const USER_SPEAKER_VOLUME_KEY: &str = "teamsync_speaker_volume";
 pub const USER_STREAM_PREVIEWS_KEY: &str = "teamsync_stream_previews";
 pub const USER_STREAM_FPS_KEY: &str = "teamsync_stream_fps";
-pub const USER_SHARE_SYSTEM_AUDIO_KEY: &str = "teamsync_share_system_audio";
+/// v2: eski anahtar varsayılan AÇIK'tı ve her Kaydet '1' yazıyordu; yankı
+/// düzeltmesi (varsayılan KAPALI) mevcut kullanıcılara da ulaşsın.
+pub const USER_SHARE_SYSTEM_AUDIO_KEY: &str = "teamsync_share_system_audio_v2";
+pub const USER_MOTION_FX_KEY: &str = "teamsync_motion_fx";
 pub const USER_SPEAKER_DEVICE_KEY: &str = "teamsync_speaker_id";
 
 /// Nothing in the settings window is saved instantly; these hold the live
@@ -233,9 +236,13 @@ pub fn revert_unsaved_settings_preview() {
     }
     clear_settings_preview();
     theme::apply_simple_ui(theme::simple_ui_enabled(), false);
-    if theme::apply_user_theme(&theme::user_theme(), false) == "custom" {
-        theme::apply_custom_colors(&theme::custom_colors(), false);
-    }
+    theme::apply_motion_fx(theme::motion_fx_enabled(), false);
+    // Renk kutuları da kayıtlı değere dönmeli; yoksa atılan renkler sonraki
+    // Kaydet'te yazılırdı.
+    let saved = theme::custom_colors();
+    theme::set_editor(&saved);
+    theme::apply_custom_colors(&saved, false);
+    theme::apply_user_theme(&theme::user_theme(), false);
     apply_microphone_volume(read_percent_preference(USER_MIC_VOLUME_KEY, 100) as f64, false);
     apply_speaker_volume(read_percent_preference(USER_SPEAKER_VOLUME_KEY, 100) as f64, false);
     sync_audio_device_selects();
@@ -294,14 +301,16 @@ pub fn update_settings_time_preview() {
 pub fn render_language_options() {
     let Some(container) = dom::qs(".language-options") else { return };
     let active = i18n::lang();
+    let check = crate::shell::ui::icon_stroke("check", 14, 2.5);
     let html = i18n::with(|i| {
         let option = |l: &String| {
             let m = i.meta.get(l);
             format!(
-                r#"<label class="language-option"><input type="radio" name="settings-language" value="{}" {} /><span class="language-flag">{}</span><span><strong>{}</strong><small>{}</small></span><i>✓</i></label>"#,
+                r#"<label class="language-option"><input type="radio" name="settings-language" value="{}" {} /><span class="language-flag">{}</span><span><strong>{}</strong><small>{}</small></span><i>{check}</i></label>"#,
                 dom::esc(l),
                 if *l == active { "checked" } else { "" },
-                dom::esc(m.map(|m| m.flag.as_str()).unwrap_or("")),
+                // Bayrak emojisi yerine dil kodu.
+                dom::esc(&l.split('-').next().unwrap_or("").to_uppercase()),
                 dom::esc(m.map(|m| m.name.as_str()).unwrap_or(l)),
                 dom::esc(m.map(|m| m.native.as_str()).unwrap_or(""))
             )
@@ -370,8 +379,10 @@ pub fn apply_user_language(language: &str, persist: bool) {
     i18n::translate_legacy_static_ui(&lang, dom::document().as_ref());
     bridge::set_app_language(&lang);
     theme::refresh_preset_labels();
+    crate::shortcuts::sync_ptt_key_ui();
     refresh_activity_cover_locale();
     crate::activities::refresh_locale();
+    crate::startup::refresh_locale();
     crate::focus::update_lock_btn();
     crate::focus::update_fullscreen_btn();
     crate::focus::update_exit_btn();
@@ -392,6 +403,10 @@ pub fn apply_user_language(language: &str, persist: bool) {
     dom::spawn(populate_settings_audio_devices());
     refresh_audio_device_default_labels();
     dom::spawn(crate::media::refresh_surfaces());
+    // Kabuk listeleri metinlerini çizerken yazar: dil değişince yeniden çizilir.
+    crate::shell::dm::render_list();
+    crate::shell::friends::render();
+    crate::call_sounds::render();
 }
 
 fn set_mic_test_button_state(active: bool) {
@@ -409,7 +424,9 @@ pub fn stop_settings_mic_test() {
     });
     set_mic_test_button_state(false);
     update_settings_mic_meter(0.0);
-    if !owns {
+    // Test oda dışında başladı ama bu arada bir aramaya girildiyse akış artık
+    // aramanın mikrofonudur; kapatmak kullanıcıyı herkese sessiz bırakıyordu.
+    if !owns || !state::with(|s| s.room.is_empty()) {
         return;
     }
     let local = state::with_mut(|s| {
@@ -435,11 +452,23 @@ async fn toggle_settings_mic_test() {
         s.settings_mic_test_owns_stream = owned;
         s.settings_mic_test_request_id
     });
-    let ok = crate::audio::vu_analyser().is_some() || crate::audio::try_setup_local_audio(Default::default()).await.is_ok();
+    // Arama bitince mikrofon kapanır ama eski ölçer kalır; yalnızca ona
+    // bakılınca test açılıyor, çubuk hiç oynamıyordu.
+    let ready = crate::audio::vu_analyser().is_some() && crate::audio::raw_mic_stream().is_some();
+    let ok = ready || crate::audio::try_setup_local_audio(Default::default()).await.is_ok();
     if state::with(|s| s.settings_mic_test_request_id) != req {
         return;
     }
     if ok {
+        // Oda dışındaki test kimseye gitmez: kendini susturmuş kullanıcı da
+        // mikrofonunu deneyebilsin.
+        if owned && state::with(|s| s.room.is_empty()) {
+            if let Some(raw) = crate::audio::raw_mic_stream() {
+                for track in raw.get_audio_tracks().iter() {
+                    track.unchecked_into::<MediaStreamTrack>().set_enabled(true);
+                }
+            }
+        }
         state::with_mut(|s| s.settings_mic_test_active = true);
         set_mic_test_button_state(true);
         crate::audio::setup_vu_meter();
@@ -468,6 +497,7 @@ pub fn set_settings_panel(name: &str) {
         "profile" => crate::shell::profile::render_editor(),
         "activity" => dom::spawn(crate::shell::activity::render_settings()),
         "account" => dom::spawn(render_account_settings()),
+        "network" => crate::net_settings::open(),
         _ => {}
     }
 }
@@ -481,7 +511,7 @@ fn date_value_ms(v: &serde_json::Value) -> Option<f64> {
     (!ms.is_nan()).then_some(ms)
 }
 
-fn format_user_date_time(v: &serde_json::Value) -> String {
+pub fn format_user_date_time(v: &serde_json::Value) -> String {
     let Some(ms) = date_value_ms(v) else { return "—".into() };
     let date = js_sys::Date::new(&ms.into());
     let opts = crate::jsobj! { "day" => "numeric", "month" => "long", "year" => "numeric" };
@@ -506,6 +536,9 @@ fn info_str(v: &serde_json::Value, k: &str) -> String {
 
 pub async fn render_account_settings() {
     let (Some(id_el), Some(code_el)) = (dom::by_id("settings-device-id"), dom::by_id("settings-login-code")) else { return };
+    // Aşağıdaki beklemeler sürerken önceki hesabın kodu görünmesin, kopyalanmasın.
+    ACCOUNT_CODE.with(|c| *c.borrow_mut() = None);
+    set_login_code_visible(&code_el, None, false);
     let legacy = state::with(|s| s.account_kind == "legacy");
     let info = bridge::get_device_info().await;
     let set = |id: &str, text: &str| dom::set_text_id(id, if text.is_empty() { "—" } else { text });
@@ -557,44 +590,90 @@ pub async fn render_account_settings() {
         })
         .unwrap_or_default();
     DEVICE_INFO_TEXT.with(|d| *d.borrow_mut() = text);
-    dom::set_text_id("settings-device-accounts", &format!("{}/{}", crate::accounts::device_accounts().len(), crate::accounts::MAX_DEVICE_ACCOUNTS));
+    // Sayaç yalnızca sunucu hesabı yerlerini sayar; eski tip hesaplar sınıra
+    // dahil değildir ve ayrı başlıkta listelenir.
+    dom::set_text_id(
+        "settings-device-accounts",
+        &tv("settings.accountsServerCount", &[("n", &crate::accounts::device_accounts().len().to_string()), ("max", &crate::accounts::MAX_DEVICE_ACCOUNTS.to_string())]),
+    );
     if let Some(list) = dom::by_id("settings-device-accounts-list") {
         let rows = crate::accounts::list_for_settings().await;
-        list.set_inner_html(
-            &rows
-                .iter()
-                .map(|acc| {
-                    let kind = acc["kind"].as_str().unwrap_or("local");
-                    let active = acc["active"].as_bool().unwrap_or(false);
-                    format!(
-                        r#"<div class="settings-device-account{}"><div><strong>{}</strong><span>{}</span></div><span class="settings-account-kind kind-{}">{}</span>{}</div>"#,
-                        if active { " is-active" } else { "" },
-                        dom::esc(acc["name"].as_str().unwrap_or("")),
-                        dom::esc(acc["id"].as_str().unwrap_or("")),
-                        dom::esc(kind),
-                        dom::esc(&t(match kind {
-                            "code" => "settings.accountKindCode",
-                            "legacy" => "settings.accountKindLegacy",
-                            _ => "settings.accountKindLocal",
-                        })),
-                        if active { format!(r#"<span class="settings-account-active">{}</span>"#, dom::esc(&t("settings.accountActive"))) } else { String::new() }
-                    )
-                })
-                .collect::<String>(),
-        );
+        let group = |title: &str, legacy: bool| {
+            let items: String = rows.iter().filter(|a| (a["kind"] == "legacy") == legacy).map(account_row_html).collect();
+            if items.is_empty() {
+                items
+            } else {
+                format!(r#"<div class="settings-device-accounts-group">{}</div>{items}"#, dom::esc(&t(title)))
+            }
+        };
+        list.set_inner_html(&format!("{}{}", group("settings.accountsServer", false), group("settings.accountsLegacyHead", true)));
     }
     dom::class_id("settings-login-code-cloud", "hidden", legacy);
     dom::class_id("settings-login-code-legacy", "hidden", !legacy);
+    set_login_code_visible(&code_el, dom::by_id("settings-login-code-toggle"), false);
+    load_account_code().await;
+    crate::msg_backup::render_card();
+}
+
+fn account_row_html(acc: &serde_json::Value) -> String {
+    let (kind, id) = (acc["kind"].as_str().unwrap_or("local"), acc["id"].as_str().unwrap_or(""));
+    let active = acc["active"].as_bool().unwrap_or(false);
+    let copy = t("settings.copyAccountId");
+    format!(
+        r#"<div class="settings-device-account{}"><div class="settings-device-account-main"><strong>{}</strong><code class="settings-device-account-id" title="{id}">{}</code></div><div class="settings-device-account-badges">{}<span class="settings-account-kind kind-{}">{}</span></div><button type="button" class="settings-icon-button settings-device-account-copy" title="{copy}" aria-label="{copy}: {id}" data-copy-account="{id}" {}>{}</button></div>"#,
+        if active { r#" is-active" aria-current="true"# } else { "" },
+        dom::esc(acc["name"].as_str().unwrap_or("")),
+        if id.is_empty() { "—".into() } else { dom::esc(id) },
+        if active { format!(r#"<span class="settings-account-active">{}</span>"#, dom::esc(&t("settings.accountActive"))) } else { String::new() },
+        dom::esc(kind),
+        dom::esc(&t(match kind {
+            "code" => "settings.accountKindCode",
+            "legacy" => "settings.accountKindLegacy",
+            _ => "settings.accountKindLocal",
+        })),
+        if id.is_empty() { "disabled" } else { "" },
+        crate::shell::ui::icon("copy", 14),
+        id = dom::esc(id),
+        copy = dom::esc(&copy)
+    )
+}
+
+// Giriş kodu: "Hesap ve Cihaz" ile "Bağlantılar > Yeni cihaz bağlama" aynı
+// önbelleği ve aynı göster/gizle mantığını kullanır.
+
+/// Etkin sunucu hesabının giriş kodunu yükler; `false`: kod yok.
+pub async fn load_account_code() -> bool {
     ACCOUNT_CODE.with(|c| *c.borrow_mut() = None);
-    dom::add_class(&code_el, "is-masked");
-    dom::set_text(&code_el, MASK);
-    if let Some(tg) = dom::by_id("settings-login-code-toggle") {
-        dom::set_attr(&tg, "data-i18n", "settings.show");
-        dom::set_text(&tg, &t("settings.show"));
+    if state::with(|s| s.account_kind != "cloud") {
+        return false;
     }
-    if !legacy {
-        let code = bridge::get_account_code(crate::accounts::active_slot()).await;
+    let owner = state::friend_id();
+    let code = bridge::get_account_code(crate::accounts::current_slot()).await.filter(|c| !c.is_empty());
+    // Yanıt beklerken hesap değiştiyse kod başkasınındır.
+    if state::friend_id() == owner {
         ACCOUNT_CODE.with(|c| *c.borrow_mut() = code);
+    }
+    ACCOUNT_CODE.with(|c| c.borrow().is_some())
+}
+
+pub fn copy_account_code() {
+    copy_settings_text(&ACCOUNT_CODE.with(|c| c.borrow().clone()).unwrap_or_default());
+}
+
+fn set_login_code_visible(code_el: &Element, button: Option<HtmlElement>, show: bool) {
+    let code = ACCOUNT_CODE.with(|c| c.borrow().clone()).filter(|_| show);
+    dom::toggle_class(code_el, "is-masked", code.is_none());
+    dom::set_text(code_el, code.as_deref().unwrap_or(MASK));
+    if let Some(b) = button {
+        let key = if code.is_some() { "settings.hide" } else { "settings.show" };
+        dom::set_attr(&b, "data-i18n", key);
+        dom::set_text(&b, &t(key));
+    }
+}
+
+pub fn toggle_login_code(code_id: &str, button_id: &str) {
+    if let Some(el) = dom::by_id(code_id).filter(|_| ACCOUNT_CODE.with(|c| c.borrow().is_some())) {
+        set_login_code_visible(&el, dom::by_id(button_id), dom::has_class(&el, "is-masked"));
     }
 }
 
@@ -622,7 +701,17 @@ fn init_account_settings() {
     dom::on_click("settings-migrate-legacy", |e| {
         let Some(btn) = e.current_target().and_then(|t| t.dyn_into::<Element>().ok()) else { return };
         dom::spawn(async move {
-            if !crate::modals::confirm(&t("settings.migrateLegacy"), &t("settings.migrateConfirm")).await {
+            let (name, id) = (Some(state::my_name()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Anonim".into()), Some(state::friend_id()).filter(|f| !f.is_empty()).unwrap_or_else(|| "—".into()));
+            // Madde madde açıklama ortalanınca okunmuyor: bu onayda sola hizalı.
+            let align = |v: &str| {
+                if let Some(m) = dom::by_id("generic-confirm-message") {
+                    dom::set_style(&m, "text-align", v);
+                }
+            };
+            align("left");
+            let ok = crate::modals::confirm_with(&t("settings.migrateLegacy"), &tv("settings.migrateConfirm", &[("name", &name), ("id", &id)]), false, "").await;
+            align("");
+            if !ok {
                 return;
             }
             let _ = btn.toggle_attribute_with_force("disabled", true);
@@ -636,16 +725,11 @@ fn init_account_settings() {
             let _ = btn.toggle_attribute_with_force("disabled", false);
         });
     });
-    dom::on_click("settings-login-code-copy", |_| copy_settings_text(&ACCOUNT_CODE.with(|c| c.borrow().clone()).unwrap_or_default()));
-    dom::on_click("settings-login-code-toggle", |e| {
-        let (Some(code_el), Some(code)) = (dom::by_id("settings-login-code"), ACCOUNT_CODE.with(|c| c.borrow().clone())) else { return };
-        let show = dom::has_class(&code_el, "is-masked");
-        dom::toggle_class(&code_el, "is-masked", !show);
-        dom::set_text(&code_el, if show { &code } else { MASK });
-        let key = if show { "settings.hide" } else { "settings.show" };
-        if let Some(b) = e.current_target().and_then(|t| t.dyn_into::<Element>().ok()) {
-            dom::set_attr(&b, "data-i18n", key);
-            dom::set_text(&b, &t(key));
+    dom::on_click("settings-login-code-copy", |_| copy_account_code());
+    dom::on_click("settings-login-code-toggle", |_| toggle_login_code("settings-login-code", "settings-login-code-toggle"));
+    dom::on_click("settings-device-accounts-list", |e| {
+        if let Some(b) = dom::closest(&e, "[data-copy-account]") {
+            copy_settings_text(&dom::data(&b, "copyAccount").unwrap_or_default());
         }
     });
 }
@@ -686,7 +770,7 @@ pub fn open_user_settings(panel: &str) {
         if !my.is_empty() {
             my
         } else {
-            storage::get("teamsync_profile").and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).and_then(|v| v["name"].as_str().map(str::to_string)).unwrap_or_else(|| "TeamSync".into())
+            storage::get("teamsync_profile").and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).and_then(|v| v["name"].as_str().map(str::to_string)).unwrap_or_else(|| "Kankord".into())
         }
     };
     dom::set_text_id("settings-profile-name", &profile_name);
@@ -695,6 +779,7 @@ pub fn open_user_settings(panel: &str) {
     }
     sync_dns_provider_select();
     dom::set_checked("user-settings-ptt", storage::get("teamsync_ptt_enabled").as_deref() == Some("1"));
+    crate::shortcuts::sync_ptt_key_ui();
     dom::set_checked("user-settings-noise-suppression", storage::get(USER_NOISE_SUPPRESSION_KEY).as_deref() != Some("0"));
     let q = storage::get(USER_QUALITY_KEY).filter(|s| !s.is_empty()).unwrap_or_else(|| {
         let v = select_value("quality-select");
@@ -707,12 +792,13 @@ pub fn open_user_settings(panel: &str) {
         sel.set_value(&storage::get(USER_STREAM_FPS_KEY).filter(|s| !s.is_empty()).unwrap_or_else(|| "30".into()));
     }
     dom::set_checked("user-stream-previews", storage::get(USER_STREAM_PREVIEWS_KEY).as_deref() != Some("0"));
-    dom::set_checked("user-share-system-audio", storage::get(USER_SHARE_SYSTEM_AUDIO_KEY).as_deref() != Some("0"));
+    dom::set_checked("user-share-system-audio", storage::get(USER_SHARE_SYSTEM_AUDIO_KEY).as_deref() == Some("1"));
     apply_microphone_volume(read_percent_preference(USER_MIC_VOLUME_KEY, 100) as f64, false);
     apply_speaker_volume(read_percent_preference(USER_SPEAKER_VOLUME_KEY, 100) as f64, false);
     dom::spawn(populate_settings_audio_devices());
     check_radio("settings-language", &i18n::lang());
     theme::apply_simple_ui(theme::simple_ui_enabled(), false);
+    theme::apply_motion_fx(theme::motion_fx_enabled(), false);
     theme::sync_theme_selection(None);
     sync_audio_device_selects();
     sync_time_format_selection();
@@ -751,19 +837,20 @@ async fn save_user_settings() {
     storage::set(USER_STREAM_PREVIEWS_KEY, if previews { "1" } else { "0" });
     storage::set(USER_SHARE_SYSTEM_AUDIO_KEY, if system_audio { "1" } else { "0" });
     theme::apply_simple_ui(simple, true);
+    theme::apply_motion_fx(dom::checked("user-settings-motion-fx"), true);
     theme::apply_user_theme(&theme_v, true);
     apply_microphone_volume(dom::value("user-mic-volume").parse().unwrap_or(100.0), true);
     apply_speaker_volume(dom::value("user-speaker-volume").parse().unwrap_or(100.0), true);
 
-    // Device lists that never filled (Save before enumerateDevices finished)
-    // must not erase the saved device.
-    for (id, key) in [("user-mic-select", USER_MIC_DEVICE_KEY), ("user-speaker-select", USER_SPEAKER_DEVICE_KEY)] {
-        if let Some(sel) = dom::by_id_as::<HtmlSelectElement>(id).filter(|s| s.options().length() > 0) {
-            if sel.value().is_empty() {
-                storage::remove(key);
-            } else {
-                storage::set(key, &sel.value());
-            }
+    // Yalnızca bu pencerede gerçekten seçilen cihaz yazılır: kayıtlı kulaklık o
+    // an takılı değilse kutu "varsayılan"ı gösterir ve başka bir ayarı
+    // kaydetmek kulaklık seçimini siliyordu.
+    let chosen = with_preview(|p| [(p.mic_device_id.clone(), USER_MIC_DEVICE_KEY), (p.speaker_device_id.clone(), USER_SPEAKER_DEVICE_KEY)]);
+    for (id, key) in chosen {
+        match id.as_deref() {
+            None => {}
+            Some("") => storage::remove(key),
+            Some(id) => storage::set(key, id),
         }
     }
     let time_format = checked_value("settings-time-format").unwrap_or_else(i18n::saved_time_format);
@@ -775,7 +862,7 @@ async fn save_user_settings() {
     }
     clear_settings_preview();
     // Saved explicitly even when it looks unchanged: with nothing stored the
-    // default is "en", and a chosen English would otherwise never be written.
+    // default is the system language, and choosing it would never be written.
     if language != i18n::saved_language() {
         apply_user_language(&language, true);
     } else {
@@ -828,6 +915,7 @@ pub fn init_user_settings() {
     theme::init_editor();
     theme::bind_settings_inputs();
     theme::apply_simple_ui(theme::simple_ui_enabled(), false);
+    theme::apply_motion_fx(theme::motion_fx_enabled(), false);
     theme::apply_user_theme(&theme::user_theme(), false);
     apply_user_language(&i18n::lang(), false);
     if let Some(q) = storage::get(USER_QUALITY_KEY).filter(|s| !s.is_empty()) {

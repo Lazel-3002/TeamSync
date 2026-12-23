@@ -326,7 +326,7 @@ pub fn run(args: &[String]) -> i32 {
     };
     let http = client();
     println!();
-    println!("TeamSync ağ tanılaması");
+    println!("Kankord ağ tanılaması");
     line();
 
     // 1) STUN + public IP

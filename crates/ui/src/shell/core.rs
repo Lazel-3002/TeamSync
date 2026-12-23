@@ -15,6 +15,8 @@ const MIC_PREF: &str = "teamsync_prejoin_mute";
 const DEAF_PREF: &str = "teamsync_prejoin_deaf";
 const LAST_VIEW: &str = "teamsync_shell_last_view";
 const LAST_CHAT: &str = "teamsync_shell_last_chat";
+/// Kaldırılan görünümler (ör. eski "calendar") kayıttan gelse de Kişiler'e düşer.
+const VIEWS: [&str; 5] = ["friends", "dm", "group", "server", "calls"];
 
 #[derive(Clone, Default, PartialEq)]
 struct ViewRef {
@@ -68,7 +70,7 @@ fn read_last_home() {
         LAST_CHAT_REF.with(|l| *l.borrow_mut() = Some(c));
     }
     if let Some(v) = ViewRef::from_json(&storage::get_value(LAST_VIEW))
-        .filter(|v| ["friends", "dm", "group", "server", "calendar", "calls"].contains(&v.view.as_str()))
+        .filter(|v| VIEWS.contains(&v.view.as_str()))
     {
         LAST_HOME.with(|l| *l.borrow_mut() = v);
     }
@@ -181,6 +183,8 @@ fn relocate() {
 }
 
 pub fn open_chat_home() {
+    // Daraltılmış "Sohbetler" listeyi boş gösteriyordu.
+    crate::shell::dm::expand_sections();
     let ok = |c: &ViewRef| match (c.view.as_str(), &c.param) {
         ("dm", Some(p)) => state::is_friend(p),
         ("group", Some(p)) => crate::space::groups::exists(p),
@@ -190,7 +194,7 @@ pub fn open_chat_home() {
         set_view(&c.view, c.param.as_deref());
         return;
     }
-    match dom::qs("#dm-list .dm-row[data-fid], #dm-list .dm-row[data-gid]") {
+    match dom::qs("#dm-list .dm-row[data-fid]:not(.is-other), #dm-list .dm-row[data-gid]") {
         Some(f) if dom::data(&f, "gid").is_some() => set_view("group", dom::data(&f, "gid").as_deref()),
         Some(f) if dom::data(&f, "fid").is_some() => set_view("dm", dom::data(&f, "fid").as_deref()),
         _ => set_view("friends", None),
@@ -209,7 +213,8 @@ pub fn set_view(next: &str, param: Option<&str>) {
         "dm" => param.as_deref().is_some_and(state::is_friend),
         "group" => param.as_deref().is_some_and(crate::space::groups::exists),
         "server" => param.as_deref().is_some_and(crate::space::servers::exists),
-        _ => true,
+        "friends" | "calls" | "call" => true,
+        _ => false,
     };
     if !valid {
         next = "friends".into();
@@ -221,7 +226,7 @@ pub fn set_view(next: &str, param: Option<&str>) {
         storage::set_json(LAST_VIEW, &h.to_json());
         LAST_HOME.with(|l| *l.borrow_mut() = h);
     }
-    for v in ["friends", "dm", "group", "server", "calendar", "calls"] {
+    for v in VIEWS {
         dom::class_id(&format!("view-{v}"), "hidden", next != v);
     }
     dom::class_id("view-call", "is-bg", next != "call");
@@ -233,7 +238,7 @@ pub fn set_view(next: &str, param: Option<&str>) {
     dom::class_id("rail-home", "active", next == "dm" || next == "group");
     dom::class_id("rail-call", "active", next == "call");
     dom::class_id("side-friends", "active", next == "friends");
-    dom::class_id("rail-calendar", "active", next == "calendar");
+
     dom::class_id("rail-calls", "active", next == "calls");
     if next == "dm" || next == "group" {
         let c = ViewRef { view: next.clone(), param: param.clone() };
@@ -284,6 +289,7 @@ fn enter() {
         }
         crate::space::server_dialogs::flush_pending_link();
     });
+    crate::msg_backup::start();
 }
 
 fn exit() {
@@ -293,6 +299,7 @@ fn exit() {
     ui::close_popover();
     crate::space::groups::stop();
     crate::space::servers::stop();
+    crate::msg_backup::stop();
     for c in ["shell-active", "qc-open", "shell-drawer-open"] {
         dom::remove_class(&dom::body(), c);
     }
@@ -306,15 +313,16 @@ fn on_call_start() {
     dom::class_id("rail-call", "hidden", false);
     dom::class_id("voice-mini", "hidden", false);
     update_voice_mini();
-    apply_prejoin_prefs();
     set_view("call", None);
+    render_user_panel();
     dom::dispatch_custom(dom::document().as_ref(), "ts:call", &crate::jsobj! { "active" => true });
 }
 
 fn on_call_end() {
-    let (self_on, mic, deaf) = state::with(|s| (s.self_mic_on, s.mic_enabled, s.deafened));
-    storage::set(MIC_PREF, if !self_on || !mic { "1" } else { "0" });
-    storage::set(DEAF_PREF, if deaf { "1" } else { "0" });
+    // Discord gibi: kullanıcının KENDİ tercihi korunur; kurucu susturması ve
+    // Bas-Konuş `self_mic_on`u değiştirmez.
+    let (muted, deaf) = state::with(|s| (!s.self_mic_on, s.deafened));
+    save_prejoin(muted, deaf);
     IN_CALL.with(|c| c.set(false));
     dom::class_id("rail-call", "hidden", true);
     dom::class_id("voice-mini", "hidden", true);
@@ -326,18 +334,15 @@ fn on_call_end() {
     dom::dispatch_custom(dom::document().as_ref(), "ts:call", &crate::jsobj! { "active" => false });
 }
 
-fn apply_prejoin_prefs() {
-    dom::set_timeout(200, || {
-        let want_deaf = storage::get(DEAF_PREF).as_deref() == Some("1");
-        let want_mute = storage::get(MIC_PREF).as_deref() == Some("1");
-        let (deaf, mic) = state::with(|s| (s.deafened, s.mic_enabled));
-        if want_deaf && !deaf {
-            dom::click_id("deaf");
-        } else if want_mute && mic && !deaf {
-            dom::click_id("mic");
-        }
-        render_user_panel();
-    });
+/// Arama dışındaki (sustur, sağır) tercihi.
+fn prejoin() -> (bool, bool) {
+    let on = |k| storage::get(k).as_deref() == Some("1");
+    (on(MIC_PREF), on(DEAF_PREF))
+}
+
+fn save_prejoin(muted: bool, deaf: bool) {
+    storage::set(MIC_PREF, if muted { "1" } else { "0" });
+    storage::set(DEAF_PREF, if deaf { "1" } else { "0" });
 }
 
 fn update_voice_mini() {
@@ -367,7 +372,11 @@ pub fn render_user_panel() {
         r.set_inner_html(&av(34));
         r.set_title(&if name.is_empty() { t("acc.title") } else { name.clone() });
     }
-    dom::set_text_id("up-name", &name);
+    if let Some(n) = dom::by_id("up-name") {
+        dom::set_text(&n, &name);
+        let user = state::with(|s| s.my_username.clone());
+        n.set_title(&if user.is_empty() { user } else { format!("@{user}") });
+    }
     if let Some(sub) = dom::by_id("up-sub") {
         dom::remove_class(&sub, "is-activity");
         if let Some(a) = crate::shell::activity::mine() {
@@ -382,7 +391,7 @@ pub fn render_user_panel() {
     let (mic_off, deaf_off) = if in_call() {
         state::with(|s| (!s.mic_enabled, s.deafened))
     } else {
-        (storage::get(MIC_PREF).as_deref() == Some("1"), storage::get(DEAF_PREF).as_deref() == Some("1"))
+        prejoin()
     };
     if let Some(m) = dom::by_id("up-mic") {
         dom::toggle_class(&m, "is-off", mic_off || deaf_off);
@@ -405,14 +414,11 @@ fn toggle_mic() {
         dom::set_timeout(0, render_user_panel);
         return;
     }
-    if storage::get(DEAF_PREF).as_deref() == Some("1") {
-        storage::set(DEAF_PREF, "0");
-        storage::set(MIC_PREF, "0");
-    } else {
-        let muted = storage::get(MIC_PREF).as_deref() == Some("1");
-        storage::set(MIC_PREF, if muted { "0" } else { "1" });
-    }
-    crate::sounds::play(if storage::get(MIC_PREF).as_deref() == Some("1") { "off" } else { "on" });
+    let (muted, deaf) = prejoin();
+    let muted = !deaf && !muted;
+    save_prejoin(muted, false);
+    crate::mic::set_preferences(muted, false);
+    crate::sounds::play(if muted { "off" } else { "on" });
     render_user_panel();
 }
 
@@ -422,9 +428,10 @@ fn toggle_deaf() {
         dom::set_timeout(0, render_user_panel);
         return;
     }
-    let next = if storage::get(DEAF_PREF).as_deref() == Some("1") { "0" } else { "1" };
-    storage::set(DEAF_PREF, next);
-    crate::sounds::play(if next == "1" { "off" } else { "on" });
+    let (muted, deaf) = prejoin();
+    save_prejoin(muted, !deaf);
+    crate::mic::set_preferences(muted, !deaf);
+    crate::sounds::play(if deaf { "on" } else { "off" });
     render_user_panel();
 }
 
@@ -529,7 +536,53 @@ pub fn show_add_menu(anchor: web_sys::Element) {
     });
 }
 
-/// Ctrl+K quick switcher over friends.
+/// Hızlı geçiş satırı: tür ("dm" | "group" | "server"), kimlik, avatar, ad, alt metin.
+struct Hit {
+    kind: &'static str,
+    id: String,
+    av: String,
+    name: String,
+    sub: String,
+}
+
+fn switcher_hits(q: &str) -> Vec<Hit> {
+    let hit = |v: &str| q.is_empty() || v.to_lowercase().contains(q);
+    let mut friends: Vec<(String, crate::state::Friend)> = state::with(|s| s.friends.iter().map(|(k, f)| (k.clone(), f.clone())).collect());
+    friends.retain(|(fid, f)| hit(&f.name) || hit(fid));
+    friends.sort_by_key(|(_, f)| !f.online);
+    let mut out: Vec<Hit> = friends
+        .into_iter()
+        .take(8)
+        .map(|(fid, f)| {
+            let st = crate::shell::status::status_of(&fid);
+            Hit {
+                kind: "dm",
+                av: ui::avatar_html(&Avatar { src: f.avatar.as_deref(), name: &f.name, seed: Some(&fid), size: 24, status: Some(&st), ..Default::default() }),
+                name: if f.name.is_empty() { fid.clone() } else { f.name },
+                sub: fid.clone(),
+                id: fid,
+            }
+        })
+        .collect();
+    out.extend(crate::space::groups::list().into_iter().filter(|g| hit(&g.title)).take(5).map(|g| Hit {
+        kind: "group",
+        av: crate::space::group_view::stack_html(&g.gid, &g.members, 24),
+        sub: crate::i18n::tv("groups.memberCount", &[("n", &g.members.len())]),
+        name: g.title,
+        id: g.gid,
+    }));
+    out.extend(crate::space::servers::list().into_iter().filter(|s| hit(&s.name)).take(5).map(|s| Hit {
+        kind: "server",
+        av: format!(r#"<span class="ts-switcher-ico">{}</span>"#, ui::icon("server", 16)),
+        sub: String::new(),
+        name: s.name,
+        id: s.sid,
+    }));
+    out.truncate(14);
+    out
+}
+
+/// Ctrl+K: arkadaşlar, gruplar ve sunucular arasında hızlı geçiş.
 pub fn open_switcher() {
     let overlay = dom::create("div");
     overlay.set_class_name("modal ts-switcher");
@@ -545,19 +598,16 @@ pub fn open_switcher() {
     let _ = dom::body().append_child(&overlay);
     let (Some(input), Some(list)) = (dom::qs_in(&overlay, "input"), dom::qs_in(&overlay, ".ts-switcher-list")) else { return };
     let input: web_sys::HtmlInputElement = input.unchecked_into();
-    let items: std::rc::Rc<RefCell<(Vec<String>, usize)>> = Default::default();
+    let items: std::rc::Rc<RefCell<(Vec<(&'static str, String)>, usize)>> = Default::default();
     let render = {
         let (input, list, items) = (input.clone(), list.clone(), items.clone());
         std::rc::Rc::new(move || {
             let q = input.value().trim().to_lowercase();
-            let mut v: Vec<(String, crate::state::Friend)> = state::with(|s| s.friends.iter().map(|(k, f)| (k.clone(), f.clone())).collect());
-            v.retain(|(fid, f)| q.is_empty() || f.name.to_lowercase().contains(&q) || fid.to_lowercase().contains(&q));
-            v.sort_by_key(|(_, f)| !f.online);
-            v.truncate(12);
+            let v = switcher_hits(&q);
             let mut it = items.borrow_mut();
             it.1 = it.1.min(v.len().saturating_sub(1));
             let sel = it.1;
-            it.0 = v.iter().map(|(k, _)| k.clone()).collect();
+            it.0 = v.iter().map(|h| (h.kind, h.id.clone())).collect();
             if v.is_empty() {
                 list.set_inner_html(&format!(r#"<div class="ts-switcher-empty">{}</div>"#, esc(&t("shell.switcherEmpty"))));
                 return;
@@ -565,19 +615,18 @@ pub fn open_switcher() {
             let html: String = v
                 .iter()
                 .enumerate()
-                .map(|(i, (fid, f))| {
-                    let st = crate::shell::status::status_of(fid);
+                .map(|(i, h)| {
                     format!(
-                        r#"
-        <button type="button" class="ts-switcher-item {}" data-fid="{}">
-          {}
-          <span>{}</span><small>{}</small>
-        </button>"#,
+                        r#"<button type="button" class="ts-switcher-item {}" data-index="{i}">{}<span>{}</span><small>{}</small><em class="ts-switcher-kind">{}</em></button>"#,
                         if i == sel { "sel" } else { "" },
-                        esc(fid),
-                        ui::avatar_html(&Avatar { src: f.avatar.as_deref(), name: &f.name, seed: Some(fid), size: 24, status: Some(&st), ..Default::default() }),
-                        esc(if f.name.is_empty() { fid } else { &f.name }),
-                        esc(fid)
+                        h.av,
+                        esc(&h.name),
+                        esc(&h.sub),
+                        esc(&t(match h.kind {
+                            "group" => "switcher.group",
+                            "server" => "switcher.server",
+                            _ => "switcher.friend",
+                        }))
                     )
                 })
                 .collect();
@@ -585,11 +634,14 @@ pub fn open_switcher() {
         })
     };
     let go = {
-        let o = overlay.clone();
-        move |fid: &str| {
+        let (o, items) = (overlay.clone(), items.clone());
+        move |index: usize| {
+            let Some((kind, id)) = items.borrow().0.get(index).cloned() else { return };
             o.remove();
-            if !fid.is_empty() {
-                crate::dm::open_dm(fid);
+            if kind == "dm" {
+                crate::dm::open_dm(&id);
+            } else {
+                set_view(kind, Some(&id));
             }
         }
     };
@@ -624,10 +676,8 @@ pub fn open_switcher() {
                 e.prevent_default();
             }
             "Enter" => {
-                let f = items.borrow().0.get(items.borrow().1).cloned();
-                if let Some(f) = f {
-                    go(&f);
-                }
+                let sel = items.borrow().1;
+                go(sel);
             }
             _ => {}
         });
@@ -635,8 +685,8 @@ pub fn open_switcher() {
     {
         let go = go.clone();
         dom::on_el(&list, "click", move |e| {
-            if let Some(b) = dom::closest(&e, "[data-fid]") {
-                go(&dom::data(&b, "fid").unwrap_or_default());
+            if let Some(i) = dom::closest(&e, "[data-index]").and_then(|b| dom::data(&b, "index")).and_then(|i| i.parse().ok()) {
+                go(i);
             }
         });
     }
@@ -653,7 +703,7 @@ pub fn open_switcher() {
 }
 
 pub fn sync_state() {
-    let logged_in = !state::friend_id().is_empty() && hidden("step-auth") && hidden("step-accounts") && hidden("step-name");
+    let logged_in = !state::friend_id().is_empty() && hidden("step-auth") && hidden("step-accounts") && hidden("step-name") && hidden("step-username");
     if logged_in && !is_active() {
         enter();
     } else if !logged_in && is_active() {
@@ -678,7 +728,7 @@ fn observe() {
     let init = web_sys::MutationObserverInit::new();
     init.set_attributes(true);
     init.set_attribute_filter(&crate::js::arr([JsValue::from_str("class")]));
-    for id in ["step-auth", "step-accounts", "step-name", "step-action", "step-join", "step-create", "step-add-friend", "login", "app"] {
+    for id in ["step-auth", "step-accounts", "step-name", "step-username", "step-action", "step-join", "step-create", "step-add-friend", "login", "app"] {
         if let Some(el) = dom::by_id(id) {
             let _ = mo.observe_with_options(&el, &init);
         }
@@ -790,6 +840,8 @@ pub fn on_friends_rendered() {
 }
 
 pub fn init() {
+    let (muted, deaf) = prejoin();
+    crate::mic::set_preferences(muted, deaf);
     relocate();
     bind();
     observe();

@@ -1,26 +1,28 @@
-//! Profile folders and the multi-instance lock.
+//! Profile folders.
 //!
-//! The app deliberately allows several instances (multiple accounts side by
-//! side, E2E peers): the first one owns `%APPDATA%\TeamSync`; every further
-//! instance runs in a throw-away `%APPDATA%\TeamSync-<pid>` that is deleted on
-//! exit. This is the same layout the Electron build used, so a user's device
-//! identity, accounts and settings are picked up unchanged.
+//! The first instance owns `%APPDATA%\TeamSync` (the same folder as 1.x, so
+//! identity, accounts and settings carry over). A second start hands over to
+//! it, see instance.rs. Only `--new-instance` opens a separate copy: it runs
+//! in a throw-away `TeamSync-<pid>` that is deleted on exit, shares the account
+//! list, and never writes the shared device identity.
 
+use crate::instance::{self, Claim};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 pub struct Paths {
     /// `%APPDATA%\TeamSync` — always the primary profile.
     pub base: PathBuf,
     /// The profile this instance uses (base, or `TeamSync-<pid>`).
     pub user_data: PathBuf,
+    /// A separate copy next to the primary one (`--new-instance`).
     pub second_instance: bool,
     /// `TEAMSYNC_USER_DATA_DIR`: a self-contained test profile (identity,
     /// accounts and settings included) that is never deleted and never
     /// registers the protocol handler.
     pub isolated: bool,
-    lock_file: PathBuf,
 }
 
 static PATHS: OnceLock<Paths> = OnceLock::new();
@@ -29,78 +31,53 @@ pub fn get() -> &'static Paths {
     PATHS.get().expect("paths::init not called")
 }
 
-fn pid_running(pid: u32) -> bool {
-    #[cfg(windows)]
-    unsafe {
-        use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-        use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-            Ok(h) => {
-                let mut code = 0u32;
-                let alive = GetExitCodeProcess(h, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
-                let _ = CloseHandle(h);
-                alive
-            }
-            // Access denied still means the process exists.
-            Err(e) => e.code() == windows::Win32::Foundation::E_ACCESSDENIED,
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        Path::new(&format!("/proc/{pid}")).exists()
-    }
-}
-
-pub fn init() -> &'static Paths {
-    // E2E runs (the old harness passed Electron's --user-data-dir).
-    if let Some(dir) = std::env::var_os("TEAMSYNC_USER_DATA_DIR").map(PathBuf::from).filter(|d| !d.as_os_str().is_empty()) {
-        let _ = fs::create_dir_all(&dir);
-        let lock_file = dir.join("teamsync.lock");
-        let _ = fs::write(&lock_file, std::process::id().to_string());
-        return PATHS.get_or_init(|| Paths { base: dir.clone(), user_data: dir, second_instance: true, isolated: true, lock_file });
-    }
-    let appdata = dirs::config_dir().unwrap_or_else(std::env::temp_dir);
-    let base = appdata.join("TeamSync");
+/// Picks the profile. `None`: this process has nothing to do, a running
+/// instance was brought to the front (or does not respond).
+pub fn init(args: &[String], link: Option<&str>) -> Option<&'static Paths> {
+    let test_dir = std::env::var_os("TEAMSYNC_USER_DATA_DIR").map(PathBuf::from).filter(|d| !d.as_os_str().is_empty());
+    let isolated = test_dir.is_some();
+    let base = test_dir.unwrap_or_else(|| dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("TeamSync"));
     let _ = fs::create_dir_all(&base);
-    let lock_file = base.join("teamsync.lock");
-    let me = std::process::id();
 
-    let mut second = false;
-    if let Ok(text) = fs::read_to_string(&lock_file) {
-        match text.trim().parse::<u32>() {
-            Ok(pid) if pid != me && pid_running(pid) => second = true,
-            Ok(_) => {}
-            Err(_) => second = !text.trim().is_empty(),
-        }
-    }
-    if std::env::var("TEAMSYNC_FORCE_SECOND_INSTANCE").as_deref() == Ok("1") {
-        second = true;
-    }
-    let user_data = if second {
-        let p = appdata.join(format!("TeamSync-{me}"));
-        let _ = fs::create_dir_all(&p);
-        p
+    let forced = !isolated && std::env::var("TEAMSYNC_FORCE_SECOND_INSTANCE").as_deref() == Ok("1");
+    let paths = if forced || args.iter().any(|a| a == "--new-instance") {
+        let mut name = base.file_name().unwrap_or_default().to_os_string();
+        name.push(format!("-{}", std::process::id()));
+        let user_data = base.with_file_name(name);
+        let _ = fs::create_dir_all(&user_data);
+        Paths { base, user_data, second_instance: true, isolated }
     } else {
-        if fs::write(&lock_file, me.to_string()).is_err() {
-            second = true;
+        match instance::claim(&base, &crate::deeplink::pipe_name(&base, isolated), link, Duration::from_secs(15)) {
+            Claim::Primary => {}
+            Claim::HandedOver => return None,
+            Claim::Stuck => {
+                if isolated {
+                    eprintln!("another instance holds {} and does not respond", base.display());
+                } else {
+                    instance::report_stuck(crate::settings::is_turkish(&base));
+                }
+                return None;
+            }
         }
-        if second {
-            let p = appdata.join(format!("TeamSync-{me}"));
-            let _ = fs::create_dir_all(&p);
-            p
-        } else {
-            base.clone()
+        // 1.x (and the installer's old copy) looks for a running instance here.
+        if let Err(e) = fs::write(base.join("teamsync.lock"), std::process::id().to_string()) {
+            eprintln!("teamsync.lock could not be written: {e}");
         }
+        Paths { user_data: base.clone(), base, second_instance: false, isolated }
     };
-    PATHS.get_or_init(|| Paths { base, user_data, second_instance: second, isolated: false, lock_file })
+    Some(PATHS.get_or_init(|| paths))
 }
 
 impl Paths {
+    /// False for `--new-instance` copies: they must not write the identity.
+    pub fn owns_base(&self) -> bool {
+        self.user_data == self.base
+    }
     pub fn file(&self, name: &str) -> PathBuf {
         self.user_data.join(name)
     }
-    /// Files that the first build kept in the base profile even for second
-    /// instances (accounts.json, device identity, settings).
+    /// Files that stay in the base profile even for separate copies
+    /// (accounts.json, device identity, settings).
     pub fn base_file(&self, name: &str) -> PathBuf {
         self.base.join(name)
     }
@@ -108,21 +85,24 @@ impl Paths {
         self.user_data.join("WebView2")
     }
 
-    /// Releases the lock (primary) or deletes the throw-away profile (secondary).
+    /// Releases the lock (primary) or deletes the throw-away profile (copy).
     pub fn cleanup(&self) {
-        if self.isolated {
-            let _ = fs::remove_file(&self.lock_file);
-        } else if self.second_instance {
+        if !self.owns_base() {
             // WebView2 may still hold files for a moment; best effort.
             for _ in 0..5 {
                 if fs::remove_dir_all(&self.user_data).is_ok() {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(200));
             }
-        } else if fs::read_to_string(&self.lock_file).ok().and_then(|t| t.trim().parse::<u32>().ok()) == Some(std::process::id()) {
-            let _ = fs::remove_file(&self.lock_file);
+        } else if instance::read_lock(&self.base) == Some(std::process::id()) {
+            let _ = fs::remove_file(self.base.join("teamsync.lock"));
         }
+    }
+
+    #[cfg(test)]
+    pub fn for_test(base: &Path, user_data: &Path) -> Paths {
+        Paths { base: base.into(), user_data: user_data.into(), second_instance: base != user_data, isolated: true }
     }
 }
 

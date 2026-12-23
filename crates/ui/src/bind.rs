@@ -2,7 +2,8 @@
 //! controls, settings/founder panels, focus controls and room shortcuts.
 
 use crate::i18n::t;
-use crate::moderation::{can_moderate_target, is_peer_moderator};
+use crate::moderation::{self, can_moderate_target, is_peer_moderator};
+use crate::shell::ui::icon;
 use crate::{audio, chat, dom, focus, mic, rtc, settings, sounds, state, storage, toast, users, volume};
 use serde_json::json;
 use wasm_bindgen::JsCast;
@@ -12,13 +13,19 @@ fn input_of(e: &Event) -> Option<HtmlInputElement> {
     e.target().and_then(|t| t.dyn_into().ok())
 }
 
+const MIC_THRESHOLD_KEY: &str = "teamsync_mic_threshold";
+
 pub fn bind_ui() {
-    if let Some(th) = dom::by_id("mic-thresh") {
+    if let Some(th) = dom::input("mic-thresh") {
+        // Kaydırıcı gerçek eşikten başlar (eskiden 20 gösterip eşik 3'tü).
+        if let Some(v) = storage::get(MIC_THRESHOLD_KEY).and_then(|v| v.parse().ok()).filter(|v| (0.0..=100.0).contains(v)) {
+            state::with_mut(|s| s.mic_threshold = v);
+        }
+        th.set_value(&state::with(|s| s.mic_threshold).to_string());
         dom::on_el(&th, "input", |e| {
-            if let Some(i) = input_of(&e) {
-                if let Ok(v) = i.value().parse::<f64>() {
-                    state::with_mut(|s| s.mic_threshold = v);
-                }
+            if let Some(v) = input_of(&e).and_then(|i| i.value().parse::<f64>().ok()) {
+                state::with_mut(|s| s.mic_threshold = v);
+                storage::set(MIC_THRESHOLD_KEY, &v.to_string());
             }
         });
     }
@@ -42,7 +49,7 @@ pub fn bind_ui() {
             if state::with(|s| s.is_sharing) {
                 crate::screen::stop_screen_share();
                 sounds::play("off");
-            } else {
+            } else if !crate::screen::is_share_starting() {
                 crate::screen::show_share_modal().await;
                 sounds::play("on");
             }
@@ -239,6 +246,39 @@ fn reopen_founder_panel() {
     render_founder_panel();
 }
 
+fn icon_label(name: &str, label: &str) -> String {
+    format!(r#"<span style="display:inline-flex;align-items:center;gap:4px;">{}<span>{label}</span></span>"#, icon(name, 13))
+}
+
+/// "Yasaklananlar": yanlışlıkla yasaklanan kişi geri alınabilsin.
+fn render_banned_list(founder: bool) {
+    dom::remove_id("founder-banned-list");
+    let people = if founder { moderation::banned_list() } else { Vec::new() };
+    let Some(players) = dom::by_id("founder-player-list").filter(|_| !people.is_empty()) else { return };
+    let host = dom::create("div");
+    host.set_id("founder-banned-list");
+    dom::set_attr(&host, "style", "margin-top:16px; display:flex; flex-direction:column; gap:8px;");
+    let title = dom::create("div");
+    dom::set_attr(&title, "style", "font-weight:bold; display:flex; align-items:center; gap:8px;");
+    title.set_inner_html(&format!("{}<span>{}</span>", icon("ban", 16), dom::esc(&t("founder.bannedList"))));
+    let _ = host.append_child(&title);
+    for (id, name) in people {
+        let row = dom::create("div");
+        dom::set_attr(&row, "style", "display:flex; align-items:center; justify-content:space-between; gap:8px;");
+        let label = dom::create("span");
+        dom::set_text(&label, &if id.is_empty() { t("founder.bannedUnknown") } else { name });
+        let b = small_btn(&dom::esc(&t("servers.unban")), "");
+        dom::on_el(&b, "click", move |_| {
+            moderation::unban(&id);
+            reopen_founder_panel();
+        });
+        let _ = row.append_child(&label);
+        let _ = row.append_child(&b);
+        let _ = host.append_child(&row);
+    }
+    let _ = players.insert_adjacent_element("afterend", &host);
+}
+
 const MUTE_ICON: &str = r#"<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;"><line x1="1" y1="1" x2="23" y2="23"></line><path d="M9 9v3a3 3 0 0 0 5.12 2.12"></path><path d="M15 9.34V4a3 3 0 0 0-5.94-.6"></path><path d="M17 16.95A7 7 0 0 1 5 12v-2"></path><path d="M19 10v2a7 7 0 0 1-.11 1.23"></path><line x1="12" y1="19" x2="12" y2="23"></line><line x1="8" y1="23" x2="16" y2="23"></line></svg>"#;
 const UNMUTE_ICON: &str = r#"<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><line x1="12" y1="19" x2="12" y2="23"></line><line x1="8" y1="23" x2="16" y2="23"></line></svg>"#;
 const KICK_ICON: &str = r#"<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path><polyline points="16 17 21 12 16 7"></polyline><line x1="21" y1="12" x2="9" y2="12"></line></svg>"#;
@@ -259,6 +299,7 @@ fn render_founder_panel() {
     dom::set_checked("founder-sfw-mode", sfw);
     refresh_sfw_chat_ban_settings();
     dom::set_checked("founder-game-mode", game);
+    dom::set_checked("founder-auto-host", state::with(|s| s.auto_host));
     dom::set_checked("founder-noise-suppression", use_ai);
     if let Some(b) = dom::by_id_as::<HtmlSelectElement>("founder-bitrate") {
         b.set_value(&rtc::audio_bitrate_kbps().to_string());
@@ -268,12 +309,13 @@ fn render_founder_panel() {
     dom::set_text_id("founder-modal-title-text", if founder { "Kurucu Ayarları" } else { "Oyuncu Yönetimi (Yetkili)" });
     dom::set_text_id(
         "founder-modal-subtitle",
-        if founder {
-            "Sadece sunucuyu kuran kişi bu ayarları görebilir."
+        &if founder {
+            t("founder.panelHint")
         } else {
-            "Kurucu tarafından sana yetki verildi: oyuncuları susturabilir veya atabilirsin."
+            "Kurucu tarafından sana yetki verildi: oyuncuları susturabilir veya atabilirsin.".to_string()
         },
     );
+    render_banned_list(founder);
     let Some(list) = dom::by_id("founder-player-list") else { return };
     list.set_inner_html("");
     let peers = state::peers();
@@ -314,7 +356,7 @@ fn render_founder_panel() {
             dom::on_el(&kb, "click", move |_| {
                 let (id, n) = (id.clone(), n.clone());
                 dom::spawn(async move {
-                    if !crate::modals::confirm("⚠️ Oyuncuyu At", &format!("\"{n}\" sunucudan atılsın mı?")).await {
+                    if !crate::modals::confirm("Oyuncuyu At", &format!("\"{n}\" sunucudan atılsın mı?")).await {
                         return;
                     }
                     rtc::broadcast(json!({ "type": "kick_peer", "targetId": id }));
@@ -332,7 +374,7 @@ fn render_founder_panel() {
 
         if founder {
             let now_mod = is_peer_moderator(&peer_id);
-            let modb = small_btn(if now_mod { "🛡️ Yetkiyi Al" } else { "🛡️ Yetki Ver" }, "");
+            let modb = small_btn(&icon_label("shield", if now_mod { "Yetkiyi Al" } else { "Yetki Ver" }), "");
             let (id, n) = (peer_id.clone(), pname.clone());
             dom::on_el(&modb, "click", move |_| {
                 let (id, n) = (id.clone(), n.clone());
@@ -342,7 +384,7 @@ fn render_founder_panel() {
                     } else {
                         format!("\"{n}\" adlı kişiye yetkili (moderatör) yetkisi verilsin mi? Bu kişi oyuncuları susturabilir ve atabilir.")
                     };
-                    if !crate::modals::confirm(if now_mod { "⚠️ Yetkiyi Al" } else { "👑 Yetki Ver" }, &msg).await {
+                    if !crate::modals::confirm_with(if now_mod { "Yetkiyi Al" } else { "Yetki Ver" }, &msg, now_mod, "").await {
                         return;
                     }
                     state::with_mut(|s| {
@@ -358,62 +400,45 @@ fn render_founder_panel() {
                     reopen_founder_panel();
                 });
             });
-            let tb = small_btn("👑 Devret", " color:#fbbf24; border-color:rgba(251, 191, 36, 0.3);");
+            let tb = small_btn(&icon_label("crown", "Devret"), " color:var(--warn); border-color:rgba(251, 191, 36, 0.3);");
+            dom::toggle_class(&tb, "hidden", !moderation::can_be_founder(&peer_id));
             let (id, n) = (peer_id.clone(), pname.clone());
             dom::on_el(&tb, "click", move |_| {
                 let (id, n) = (id.clone(), n.clone());
                 dom::spawn(async move {
                     let msg = format!("Sunucu sahipliğini \"{n}\" adlı kişiye devretmek istediğine emin misin? Bu işlemden sonra kurucu yetkisini kaybedeceksin.");
-                    if !crate::modals::confirm("👑 Sahipliği Devret", &msg).await {
+                    if !crate::modals::confirm("Sahipliği Devret", &msg).await || !moderation::transfer_founder_to(&id, false) {
                         return;
                     }
-                    let old = state::with_mut(|s| {
-                        s.is_room_founder = false;
-                        s.founder_id = Some(id.clone());
-                        s.moderators.remove(&id);
-                        s.my_id.clone()
-                    });
-                    rtc::broadcast(json!({ "type": "transfer_ownership", "targetId": id, "fromId": old }));
-                    users::refresh_user_role_badge(&old);
-                    users::refresh_user_role_badge(&id);
-                    users::update_founder_menu_visibility();
                     dom::class_id("founder-settings-modal", "hidden", true);
                     toast::info(&format!("{} {n} {}", t("toast.ownershipTransferredPrefix"), t("toast.ownershipTransferredSuffix")));
                 });
             });
-            let bb = small_btn("🚫 Yasakla", " color:var(--danger); border-color:rgba(239, 68, 68, 0.3);");
+            let bb = small_btn(&icon_label("ban", "Yasakla"), " color:var(--danger); border-color:rgba(239, 68, 68, 0.3);");
             let (id, n) = (peer_id.clone(), pname.clone());
             dom::on_el(&bb, "click", move |_| {
                 let (id, n) = (id.clone(), n.clone());
                 dom::spawn(async move {
                     let msg = format!("\"{n}\" bu sunucudan kalıcı olarak yasaklansın mı? Bu kişi bir daha bu odaya giremez.");
-                    if !crate::modals::confirm("🚫 Kalıcı Yasakla", &msg).await {
+                    if !crate::modals::confirm("Kalıcı Yasakla", &msg).await || !state::with(|s| s.is_room_founder) {
                         return;
                     }
-                    let room = state::with_mut(|s| {
-                        s.banned_ids.insert(id.clone());
-                        s.room.clone()
-                    });
-                    if !room.is_empty() {
-                        crate::moderation::save_room_bans(&room);
-                    }
-                    rtc::broadcast(json!({ "type": "ban_peer", "targetId": id }));
-                    rtc::remove_peer(&id);
+                    moderation::ban_peer(&id);
                     toast::info(&format!("{n} {}", t("toast.peerBannedPermanently")));
                     reopen_founder_panel();
                 });
             });
             let banned = chat::is_chat_banned(&peer_id);
             let cb = small_btn(
-                if banned { "💬 Sohbet yasağını kaldır" } else { "💬 Sohbetten yasakla" },
-                if banned { " color:var(--ok); border-color:rgba(74,222,128,0.3);" } else { " color:#fbbf24; border-color:rgba(251,191,36,0.3);" },
+                &icon_label("messageCircle", if banned { "Sohbet yasağını kaldır" } else { "Sohbetten yasakla" }),
+                if banned { " color:var(--ok); border-color:rgba(74,222,128,0.3);" } else { " color:var(--warn); border-color:rgba(251,191,36,0.3);" },
             );
             let (id, n) = (peer_id.clone(), pname.clone());
             dom::on_el(&cb, "click", move |_| {
                 let (id, n) = (id.clone(), n.clone());
                 dom::spawn(async move {
                     let action = if banned { "sohbet yasağı kaldırılsın mı?" } else { "sohbetten yasaklansın mı?" };
-                    if !crate::modals::confirm("💬 Sohbet Moderasyonu", &format!("\"{n}\" {action}")).await {
+                    if !crate::modals::confirm("Sohbet Moderasyonu", &format!("\"{n}\" {action}")).await {
                         return;
                     }
                     chat::set_chat_ban(&id, !banned, true);
@@ -431,7 +456,37 @@ fn render_founder_panel() {
     }
 }
 
+/// "Kurucu: bağlantısı en iyi olan" anahtarı, kurucu ayarlarının başında.
+fn mount_auto_host_switch() {
+    let Some(host) = dom::by_id("founder-owner-only-settings") else { return };
+    let row = dom::create_with(
+        "div",
+        "founder-autohost-row",
+        &format!(
+            r#"<label for="founder-auto-host" style="font-weight:bold; display:flex; align-items:center; gap:8px;">{}<span data-i18n="founder.autoHost">{}</span></label>
+      <label class="switch"><input type="checkbox" id="founder-auto-host"><span class="slider round"></span></label>"#,
+            icon("crown", 16),
+            dom::esc(&t("founder.autoHost"))
+        ),
+    );
+    dom::set_attr(&row, "style", "margin-top:20px; display:flex; align-items:center; justify-content:space-between; gap:12px;");
+    let desc = dom::create_with("p", "muted", "");
+    dom::set_attr(&desc, "style", "margin-top:10px; font-size:12px;");
+    dom::set_attr(&desc, "data-i18n", "founder.autoHostDesc");
+    dom::set_text(&desc, &t("founder.autoHostDesc"));
+    let _ = host.prepend_with_node_2(&row, &desc);
+    if let Some(el) = dom::input("founder-auto-host") {
+        let e2 = el.clone();
+        dom::on_el(&el, "change", move |_| {
+            if !moderation::set_room_auto_host(e2.checked()) {
+                e2.set_checked(state::with(|s| s.auto_host));
+            }
+        });
+    }
+}
+
 fn bind_founder_toggles() {
+    mount_auto_host_switch();
     if let Some(el) = dom::input("founder-friends-only") {
         let e2 = el.clone();
         dom::on_el(&el, "change", move |_| {
@@ -451,12 +506,7 @@ fn bind_founder_toggles() {
             let on = e2.checked();
             state::with_mut(|s| s.sfw_mode = on);
             if on {
-                let (name, locked) = state::with(|s| (s.room_name.clone(), s.crypto_key.is_some()));
-                if let Some(n) = name.filter(|n| !n.is_empty()) {
-                    let c = teamsync_core::filter::censor(&n);
-                    dom::set_text_id("room-title", &format!("# {c}{}", if locked { " 🔒" } else { "" }));
-                    state::with_mut(|s| s.room_name = Some(c));
-                }
+                crate::room::censor_room_title();
                 chat::load_ai_filter();
             }
             refresh_sfw_chat_ban_settings();

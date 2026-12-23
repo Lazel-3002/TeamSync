@@ -125,7 +125,8 @@ struct Board {
     grid: bool,
     version: u64,
     images: indexmap::IndexMap<String, ImgRec>,
-    image_parts: HashMap<String, Vec<Option<String>>>,
+    /// "gönderen|kimlik" → yarım kalan resim aktarımı.
+    image_parts: HashMap<String, ImgPending>,
     ctx: Option<Ctx>,
     canvas: Option<HtmlCanvasElement>,
     dpr: f64,
@@ -1278,28 +1279,47 @@ fn send_image_data(id: &str, target: Option<&str>) {
     send(json!({ "type": "wb2-img-end", "id": id }));
 }
 
-fn receive_image_part(msg: &Value) {
+struct ImgPending {
+    parts: Vec<Option<String>>,
+    at: f64,
+    from: String,
+}
+
+/// Yarım kalan aktarımlar: gönderen başına en fazla 4, en fazla 60 sn.
+const IMG_PENDING_PER_PEER: usize = 4;
+const IMG_PENDING_TTL: f64 = 60_000.0;
+
+fn receive_image_part(peer: &str, msg: &Value) {
     let id: String = msg["id"].as_str().unwrap_or("").chars().take(24).collect();
     if id.is_empty() {
         return;
     }
+    // Başka bir eş süren aktarımın parçalarını ezemesin.
+    let key = format!("{peer}|{id}");
     match msg["type"].as_str() {
         Some("wb2-img-begin") => {
-            let Some(total) = num(&msg["total"]).filter(|t| *t > 0.0 && *t <= 400.0) else { return };
-            w(|b| b.image_parts.insert(id, vec![None; total as usize]));
+            let Some(total) = num(&msg["total"]).filter(|t| t.fract() == 0.0 && (1.0..=400.0).contains(t)) else { return };
+            let now = dom::now();
+            w(|b| {
+                b.image_parts.retain(|_, p| now - p.at <= IMG_PENDING_TTL);
+                let mine = b.image_parts.values().filter(|p| p.from == peer).count();
+                if mine < IMG_PENDING_PER_PEER || b.image_parts.contains_key(&key) {
+                    b.image_parts.insert(key, ImgPending { parts: vec![None; total as usize], at: now, from: peer.into() });
+                }
+            });
         }
         Some("wb2-img-part") => {
             let (Some(seq), Some(data)) = (num(&msg["seq"]).filter(|s| s.fract() == 0.0 && *s >= 0.0), msg["data"].as_str().filter(|d| d.len() <= IMG_CHUNK * 4)) else { return };
             w(|b| {
-                if let Some(parts) = b.image_parts.get_mut(&id) {
-                    if let Some(slot) = parts.get_mut(seq as usize) {
+                if let Some(p) = b.image_parts.get_mut(&key) {
+                    if let Some(slot) = p.parts.get_mut(seq as usize) {
                         *slot = Some(data.into());
                     }
                 }
             });
         }
         _ => {
-            let Some(parts) = w(|b| b.image_parts.remove(&id)) else { return };
+            let Some(ImgPending { parts, .. }) = w(|b| b.image_parts.remove(&key)) else { return };
             if parts.iter().any(Option::is_none) {
                 return;
             }
@@ -2254,7 +2274,8 @@ pub fn handle_message(peer: &str, msg: &Value) -> bool {
     let f = |k: &str| num(&msg[k]).unwrap_or(f64::NAN);
     match ty {
         "wb2-hello" => {
-            if should_answer(peer) {
+            // En küçük kimlikli eşin tahtası boşsa yeni gelen boş görüyordu.
+            if w(|b| !b.ops.is_empty()) || should_answer(peer) {
                 sync_to(peer);
             }
         }
@@ -2294,7 +2315,7 @@ pub fn handle_message(peer: &str, msg: &Value) -> bool {
                 scale_ids(&ids, f("factor"), f("cx"), f("cy"));
             }
         }
-        "wb2-img-begin" | "wb2-img-part" | "wb2-img-end" => receive_image_part(msg),
+        "wb2-img-begin" | "wb2-img-part" | "wb2-img-end" => receive_image_part(peer, msg),
         "wb2-clear" | "wb-clear" => clear_local(),
         "wb2-paper" => set_paper(msg["mode"].as_str().unwrap_or("light"), false),
         "wb2-live" => {
@@ -2583,6 +2604,10 @@ pub fn init() {
     update_history_buttons();
     focus::make_card_focusable(&c);
     resize();
+}
+
+pub fn set_joined(v: bool) {
+    w(|b| b.joined = v);
 }
 
 /// Leaving the room: a board belongs to its room.

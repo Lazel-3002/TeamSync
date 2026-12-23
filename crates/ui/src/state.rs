@@ -95,6 +95,15 @@ pub struct Peer {
     pub analyser: Option<AnalyserNode>,
     pub silent_gain: Option<GainNode>,
     pub latency_ms: Option<f64>,
+    /// Hello'daki istemci türü ("android"); masaüstü göndermez.
+    pub plat: Option<String>,
+    /// Son bağlantı skoru ve geldiği an.
+    pub conn_score: Option<(teamsync_core::founder::ConnScore, f64)>,
+    pub founder_reply_at: f64,
+    /// Veri kanalının açıldığı an; 0 = kapalı.
+    pub dc_open_at: f64,
+    /// Veri kanalından gelen son mesaj (ping dahil).
+    pub last_dc_at: f64,
 }
 
 impl Peer {
@@ -158,11 +167,16 @@ pub struct IncomingDmFile {
 
 pub struct RoomFile {
     pub peer_id: String,
+    pub from_name: String,
     pub meta: Value,
     pub size: usize,
     pub chunks: Vec<js_sys::Uint8Array>,
+    /// MQTT yedeğinde parçalar numaralıdır (kopya ve sıra karışıklığı olur).
+    pub parts: std::collections::BTreeMap<u64, js_sys::Uint8Array>,
     pub received: usize,
     pub last_chunk_at: f64,
+    /// "Bitti" mesajı son parçalardan önce geldi: kısa süre beklenir.
+    pub done_timer: i32,
 }
 
 pub struct State {
@@ -238,6 +252,7 @@ pub struct State {
     pub moderators: HashSet<String>,
     pub server_muted_ids: HashSet<String>,
     pub banned_ids: HashSet<String>,
+    /// `seat`'in aynası; yalnızca moderation.rs yazar.
     pub founder_id: Option<String>,
     pub joined_at: f64,
     pub room_name: Option<String>,
@@ -254,7 +269,7 @@ pub struct State {
     pub ice_wide_mode: bool,
     pub dynamic_turn_servers: Vec<Value>,
     pub shared_turn: Vec<Value>,
-    pub shared_turn_serialized: String,
+
     // account
     pub account_kind: String,
     pub account_slot: Option<u32>,
@@ -267,6 +282,20 @@ pub struct State {
     pub ui_active: bool,
     pub room_presence_of: HashMap<String, Value>,
     pub processed_messages: HashSet<String>,
+    // Kurucu koltuğu (moderation.rs)
+    pub seat: teamsync_core::founder::Seat,
+    pub auto_host: bool,
+    pub my_conn_score: Option<teamsync_core::founder::ConnScore>,
+    /// Yalnızca E2E testi: bağlantı farkı taklidi (ms).
+    pub debug_rtt_bias: f64,
+    /// Süren oda açılışının jetonu; çıkışta ve yeni açılışta değişir.
+    pub room_start_token: u32,
+    /// Odadan kendimiz çıkıyoruz: "ayrıldı" bildirimi ve halef seçimi yok.
+    pub leaving_room: bool,
+    /// Anahtar yenilendiği için aynı görüşme yeni odaya taşınıyor (groups / servers).
+    pub room_hopping: bool,
+    /// Benzersiz kullanıcı adı (`state.myUsername`); yerel hesaplarda boş.
+    pub my_username: String,
 }
 
 impl Default for State {
@@ -357,7 +386,7 @@ impl Default for State {
             ice_wide_mode: false,
             dynamic_turn_servers: Vec::new(),
             shared_turn: Vec::new(),
-            shared_turn_serialized: String::new(),
+
             account_kind: String::new(),
             account_slot: None,
             supabase_user_id: None,
@@ -369,6 +398,14 @@ impl Default for State {
             ui_active: true,
             room_presence_of: HashMap::new(),
             processed_messages: HashSet::new(),
+            seat: Default::default(),
+            auto_host: false,
+            my_conn_score: None,
+            debug_rtt_bias: 0.0,
+            room_start_token: 0,
+            leaving_room: false,
+            room_hopping: false,
+            my_username: String::new(),
         }
     }
 }
@@ -418,13 +455,8 @@ pub fn is_friend(id: &str) -> bool {
     with(|s| s.friends.get(id).is_some_and(|f| !f.temporary))
 }
 
-/// Publishes JSON on the personal-events topic of another user.
+/// Publishes JSON on the personal-events topic of another user (encrypted when
+/// the friend's account key is known; see `space::dm_e2ee`).
 pub fn publish_user_event(target_friend_id: &str, payload: &Value, qos1: bool) {
-    if let Some(c) = global_mqtt() {
-        c.publish(
-            &format!("teamsync/user/{target_friend_id}/events"),
-            &payload.to_string(),
-            if qos1 { mqtt::PubOpts::QOS1 } else { mqtt::PubOpts::default() },
-        );
-    }
+    crate::space::dm_e2ee::publish(target_friend_id, payload, qos1);
 }

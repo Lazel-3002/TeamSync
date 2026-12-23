@@ -22,6 +22,7 @@ wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
 serde-wasm-bindgen = "0.6"
 indexmap = { version = "2", features = ["serde"] }
+qrcodegen = "1.8"
 
 [dependencies.web-sys]
 workspace = true

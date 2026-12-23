@@ -1,17 +1,20 @@
 //! Reliable DM delivery (outbox + acks for v2 clients) and reactions
 //! (port of js/dm-extras.js).
 
-use crate::mqtt::PubOpts;
 use crate::shell::ui::esc;
 use crate::{dom, state, storage};
 use serde_json::{json, Map, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 
 const MAX_TRIES: u64 = 20;
 
 thread_local! {
     static OUTBOX: RefCell<Map<String, Value>> = RefCell::new(Map::new());
     static LOADED_FOR: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Yeniden gidecek dosyalar: (hesap, arkadaş, mesaj kimliği).
+    static FILES: RefCell<VecDeque<(String, String, String)>> = const { RefCell::new(VecDeque::new()) };
+    static FILES_BUSY: Cell<bool> = const { Cell::new(false) };
 }
 
 fn key(me: &str) -> String {
@@ -40,12 +43,16 @@ fn persist() {
 
 fn publish(fid: &str, payload: &Value, qos1: bool) -> bool {
     match state::global_mqtt().filter(|c| c.connected()) {
-        Some(c) if !fid.is_empty() => {
-            c.publish(&format!("teamsync/user/{fid}/events"), &payload.to_string(), if qos1 { PubOpts::QOS1 } else { PubOpts::default() });
+        Some(_) if !fid.is_empty() => {
+            state::publish_user_event(fid, payload, qos1);
             true
         }
         _ => false,
     }
+}
+
+fn is_online(fid: &str) -> bool {
+    state::with(|s| s.friends.get(fid).is_some_and(|f| f.online))
 }
 
 fn supports_ack(fid: &str) -> bool {
@@ -68,18 +75,12 @@ fn rerender(fid: &str) {
     }
 }
 
-/// Queues a sent DM until the friend acknowledges it (only v2 clients ack).
-pub fn track(fid: &str, payload: &Value) -> bool {
-    ensure_loaded();
-    let Some(mid) = payload["mid"].as_str() else { return false };
-    if !supports_ack(fid) {
-        return false;
-    }
+fn queue(fid: &str, item: Value) {
     OUTBOX.with(|o| {
         let mut o = o.borrow_mut();
         let list = o.entry(fid.to_string()).or_insert_with(|| json!([]));
         if let Some(a) = list.as_array_mut() {
-            a.push(json!({ "mid": mid, "payload": payload, "at": dom::now(), "tries": 1 }));
+            a.push(item);
             if a.len() > 200 {
                 let cut = a.len() - 200;
                 a.drain(..cut);
@@ -87,7 +88,27 @@ pub fn track(fid: &str, payload: &Value) -> bool {
         }
     });
     persist();
+}
+
+/// Gönderilen DM'yi kuyruğa alır; `true` → mesaj "bekliyor" işaretlenmeli.
+///  - onay destekleyen arkadaş: onay gelene kadar bekler;
+///  - çevrimdışı ya da hiç gönderilemeyen mesaj: arkadaş çevrimiçi olunca
+///    gönderilir; o an hâlâ eski sürümse BİR kez gönderilip kuyruktan düşer.
+pub fn track(fid: &str, payload: &Value, unsent: bool) -> bool {
+    ensure_loaded();
+    let Some(mid) = payload["mid"].as_str() else { return false };
+    let ack = supports_ack(fid);
+    if !ack && !unsent && is_online(fid) {
+        return false;
+    }
+    queue(fid, json!({ "mid": mid, "payload": payload, "at": dom::now(), "tries": if unsent { 0 } else { 1 }, "once": !ack }));
     true
+}
+
+/// Çevrimdışı görünen arkadaşa giden dosya: içerik mesaj geçmişinde durur.
+pub fn track_file(fid: &str, mid: &str) {
+    ensure_loaded();
+    queue(fid, json!({ "mid": mid, "file": true, "at": dom::now() }));
 }
 
 pub fn send_ack(to: &str, mid: &str) {
@@ -99,6 +120,10 @@ pub fn send_ack(to: &str, mid: &str) {
 pub fn on_ack(data: &Value) {
     ensure_loaded();
     let (Some(fid), Some(mid)) = (data["fromId"].as_str(), data["mid"].as_str()) else { return };
+    settle(fid, mid);
+}
+
+fn drop_item(fid: &str, mid: &str) {
     let changed = OUTBOX.with(|o| {
         let mut o = o.borrow_mut();
         let Some(list) = o.get_mut(fid).and_then(|l| l.as_array_mut()) else { return false };
@@ -113,10 +138,65 @@ pub fn on_ack(data: &Value) {
     if changed {
         persist();
     }
-    let cleared = with_message(fid, mid, |m| m.as_object_mut().and_then(|o| o.remove("pending")).is_some()).unwrap_or(false);
-    if cleared {
+}
+
+fn take_flag(m: &mut Value, key: &str) -> bool {
+    m.as_object_mut().and_then(|o| o.remove(key)).is_some()
+}
+
+/// Kuyruktan düşürür, "bekliyor / iletilemedi" notunu kaldırır.
+fn settle(fid: &str, mid: &str) {
+    drop_item(fid, mid);
+    if with_message(fid, mid, |m| take_flag(m, "pending") | take_flag(m, "failed")).unwrap_or(false) {
         rerender(fid);
     }
+}
+
+/// "Bekliyor" → "iletilemedi" (ya da yalnızca not kalkar).
+fn give_up(fid: &str, mid: &str, failed: bool) -> bool {
+    with_message(fid, mid, |m| {
+        let was = take_flag(m, "pending");
+        if was && failed {
+            m["failed"] = json!(true);
+        }
+        was
+    })
+    .unwrap_or(false)
+}
+
+/// Dosyalar tek tek gider: alıcı aynı anda en çok dördünü kabul ediyor.
+fn resend_file(fid: &str, mid: &str) {
+    let job = (state::friend_id(), fid.to_string(), mid.to_string());
+    let known = FILES.with(|f| {
+        let mut f = f.borrow_mut();
+        let known = f.contains(&job);
+        if !known {
+            f.push_back(job);
+        }
+        known
+    });
+    if known || FILES_BUSY.with(|b| b.replace(true)) {
+        return;
+    }
+    dom::spawn(async {
+        while let Some((me, fid, mid)) = FILES.with(|f| f.borrow_mut().pop_front()) {
+            if state::friend_id() != me || !is_pending(&fid, &mid) {
+                continue;
+            }
+            let Some(m) = with_message(&fid, &mid, |m| m.clone()).filter(|m| m["content"].as_str().is_some_and(|c| !c.is_empty())) else {
+                // İçerik yer açmak için silinmiş: gönderilemez.
+                drop_item(&fid, &mid);
+                if give_up(&fid, &mid, true) {
+                    rerender(&fid);
+                }
+                continue;
+            };
+            if is_online(&fid) && crate::dm::resend_dm_file(&fid, &m).await && state::friend_id() == me {
+                settle(&fid, &mid);
+            }
+        }
+        FILES_BUSY.with(|b| b.set(false));
+    });
 }
 
 pub fn resend(fid: &str) {
@@ -124,27 +204,61 @@ pub fn resend(fid: &str) {
     if state::global_mqtt().filter(|c| c.connected()).is_none() {
         return;
     }
-    let payloads: Vec<Value> = OUTBOX.with(|o| {
+    let ack = supports_ack(fid);
+    let (mut send, mut files, mut given_up) = (Vec::new(), Vec::new(), Vec::new());
+    OUTBOX.with(|o| {
         let mut o = o.borrow_mut();
-        let Some(list) = o.get_mut(fid).and_then(|l| l.as_array_mut()) else { return Vec::new() };
-        let mut out = Vec::new();
-        for item in list.iter_mut() {
+        let Some(list) = o.get_mut(fid).and_then(|l| l.as_array_mut()) else { return };
+        list.retain_mut(|item| {
+            let mid = item["mid"].as_str().unwrap_or("").to_string();
+            if item["file"] == true {
+                files.push(mid);
+                return true;
+            }
             let tries = item["tries"].as_u64().unwrap_or(0);
             if tries >= MAX_TRIES {
-                continue;
+                // Son denemeden de onay gelmedi: sonsuza dek "gönderiliyor" kalmasın.
+                given_up.push((mid, true));
+                return false;
             }
             item["tries"] = json!(tries + 1);
-            out.push(item["payload"].clone());
-        }
-        list.retain(|i| i["tries"].as_u64().unwrap_or(0) < MAX_TRIES);
-        out
-    });
-    persist();
-    for (i, p) in payloads.into_iter().enumerate() {
-        let fid = fid.to_string();
-        dom::set_timeout(120 * i as i32, move || {
-            publish(&fid, &p, false);
+            if ack {
+                item["once"] = json!(false);
+            }
+            send.push(item["payload"].clone());
+            if item["once"] == true {
+                // Eski sürüm alıcı: bir kez gönder, onay bekleme.
+                given_up.push((mid, false));
+                return false;
+            }
+            true
         });
+        if list.is_empty() {
+            o.remove(fid);
+        }
+    });
+    if send.is_empty() && files.is_empty() && given_up.is_empty() {
+        return;
+    }
+    persist();
+    for mid in files {
+        resend_file(fid, &mid);
+    }
+    let me = state::friend_id();
+    for (i, p) in send.into_iter().enumerate() {
+        let (fid, me) = (fid.to_string(), me.clone());
+        dom::set_timeout(120 * i as i32, move || {
+            if state::friend_id() == me {
+                publish(&fid, &p, false);
+            }
+        });
+    }
+    let mut cleared = false;
+    for (mid, failed) in given_up {
+        cleared |= give_up(fid, &mid, failed);
+    }
+    if cleared {
+        rerender(fid);
     }
 }
 
@@ -167,7 +281,7 @@ fn apply_reaction(m: &mut Value, who: &str, emoji: &str, remove: bool) {
     if !m["reactions"].is_object() {
         m["reactions"] = json!({});
     }
-    let r = m["reactions"].as_object_mut().unwrap();
+    let Some(r) = m["reactions"].as_object_mut() else { return };
     let mut list: Vec<String> = r.get(emoji).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
     list.retain(|w| w != who);
     if !remove {

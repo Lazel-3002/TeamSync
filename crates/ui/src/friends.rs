@@ -23,6 +23,8 @@ thread_local! {
     static JOIN_ANSWER_TIMER: dom::Timer = const { dom::Timer::new() };
     static JOIN_RETRY: dom::Interval = const { dom::Interval::new() };
     static LAST_INVITE_SENT: Cell<f64> = const { Cell::new(0.0) };
+    /// Katılma isteği gönderildiğinde bulunduğum oda (boş: odada değildim).
+    static JOIN_FROM_ROOM: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     static PENDING_JOIN_REQ: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -37,6 +39,14 @@ pub fn is_persistent_friend_id(id: &str) -> bool {
         && [8, 13, 18, 23].iter().all(|&i| b[i] == b'-')
         && id.chars().enumerate().all(|(i, c)| [8, 13, 18, 23].contains(&i) || c.is_ascii_hexdigit());
     !is_uuid
+}
+
+pub fn is_blocked(fid: &str) -> bool {
+    crate::shell::friends::is_blocked(fid)
+}
+
+pub fn pending_join_room() -> String {
+    JOIN_FROM_ROOM.with(|r| r.borrow().clone())
 }
 
 fn warn_stale(fid: &str) {
@@ -66,9 +76,13 @@ fn ensure_bound() {
                 Some("dm") => crate::dm::open_dm(&fid),
                 Some("join") => request_join_room(&fid),
                 Some("mute") => toggle_mute_friend(&fid),
-                Some("remove") => {
-                    let f = fid.clone();
-                    dom::spawn(async move { remove_friend(&f).await });
+                Some("call") => {
+                    dom::stop(&e);
+                    crate::shell::dm::call_friend(&fid);
+                }
+                Some("more") => {
+                    dom::stop(&e);
+                    crate::shell::friends::open_row_menu(&fid, target.clone().into());
                 }
                 _ => {}
             }
@@ -91,7 +105,29 @@ const SVG_CHAT: &str = r#"<svg width="14" height="14" viewBox="0 0 24 24" fill="
 const SVG_JOIN: &str = r#"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"></rect><path d="M6 12h4"></path><path d="M8 10v4"></path><line x1="15" y1="13" x2="15.01" y2="13"></line><line x1="18" y1="11" x2="18.01" y2="11"></line></svg>"#;
 const SVG_MUTED: &str = r#"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line></svg>"#;
 const SVG_SOUND: &str = r#"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>"#;
-const SVG_REMOVE: &str = r#"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="8.5" cy="7" r="4"></circle><line x1="23" y1="11" x2="17" y2="11"></line></svg>"#;
+const SVG_CALL: &str = r#"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"></path></svg>"#;
+const SVG_MORE: &str = r#"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="1"></circle><circle cx="12" cy="12" r="1"></circle><circle cx="19" cy="12" r="1"></circle></svg>"#;
+
+/// Adın yanındaki etiketler: @kullanıcı adı, değişen anahtar, sessize alınmış.
+fn name_tags(fid: &str, f: &Friend) -> String {
+    let mut out = String::new();
+    if let Some(u) = f.extra.get("username").and_then(Value::as_str).filter(|u| !u.is_empty()) {
+        out += &format!("<span class=\"friend-username\" title=\"{}\">@{}</span>", escape_html(&t("uname.label")), escape_html(u));
+    }
+    if crate::space::dm_e2ee::status(fid).mode == "changed" {
+        out += &format!(
+            "<span class=\"friend-key-tag\" title=\"{}\">{}<span>{}</span></span>",
+            escape_html(&tv("e2e.keyChanged", &[("name", &if f.name.is_empty() { fid } else { &f.name })])),
+            crate::shell::ui::icon("alert", 12),
+            escape_html(&t("e2e.badgeChanged"))
+        );
+    }
+    if f.is_muted {
+        let m = escape_html(&t("friends.mutedBadge"));
+        out += &format!("<span class=\"friend-muted-tag\" title=\"{m}\">{}<span>{m}</span></span>", crate::shell::ui::icon("bellOff", 12));
+    }
+    out
+}
 
 fn friend_row(fid: &str, f: &Friend) -> String {
     let status = crate::shell::status::status_of(fid);
@@ -128,17 +164,31 @@ fn friend_row(fid: &str, f: &Friend) -> String {
     format!(
         r#"<div class="friend-info" data-act="dm" style="cursor:pointer;">
   <div class="friend-avatar-wrap" data-act="profile" title="{about}">{avatar_html}<div class="friend-status fs-dot s-{status} {online_cls}" id="{dot_id}"></div></div>
-  <div class="friend-copy"><b class="friend-name">{name}</b>{sub}{room}</div>
+  <div class="friend-copy"><b class="friend-name">{name}</b>{tags}{sub}{room}</div>
 </div>
 <div class="friend-actions">
   <button class="icon-btn sm friend-action-chat" style="display: flex; align-items: center; justify-content: center;" data-act="dm" title="{msg}">{SVG_CHAT}</button>
+  {call}
   {join}
   <button class="icon-btn sm friend-action-mute {muted_cls}" style="display: flex; align-items: center; justify-content: center;" data-act="mute" title="{mute_title}">{mute_svg}</button>
-  <button class="icon-btn sm friend-action-remove" style="display: flex; align-items: center; justify-content: center;" data-act="remove" title="{remove}">{SVG_REMOVE}</button>
+  <button type="button" class="icon-btn sm friend-action-more" style="display: flex; align-items: center; justify-content: center;" data-act="more" title="{more}" aria-label="{more}" aria-haspopup="menu">{SVG_MORE}</button>
 </div>"#,
         about = escape_html(&t("profile.aboutMe")),
         dot_id = safe_dom_id("status-", fid),
         name = escape_html(&f.name),
+        tags = name_tags(fid, f),
+        call = if !online_cls.is_empty() && !in_room && fid != state::friend_id() {
+            // Aramadaki arkadaş için "Katıl" düğmesi var.
+            let busy = crate::shell::core::in_call();
+            format!(
+                "<button type=\"button\" class=\"icon-btn sm friend-action-call\" style=\"display: flex; align-items: center; justify-content: center;\" data-act=\"call\" title=\"{}\" aria-label=\"{}\"{}>{SVG_CALL}</button>",
+                escape_html(&t(if busy { "chat.callBusy" } else { "chat.call" })),
+                escape_html(&t("chat.call")),
+                if busy { " aria-disabled=\"true\"" } else { "" }
+            )
+        } else {
+            String::new()
+        },
         room = if in_room {
             format!(
                 "<div class=\"friend-presence\"><svg width=\"8\" height=\"8\" viewBox=\"0 0 24 24\" fill=\"currentColor\" stroke=\"none\"><circle cx=\"12\" cy=\"12\" r=\"12\"></circle></svg><span>{}</span></div>",
@@ -159,7 +209,7 @@ fn friend_row(fid: &str, f: &Friend) -> String {
         muted_cls = if f.is_muted { "is-on" } else { "" },
         mute_title = escape_html(&t(if f.is_muted { "profile.unmute" } else { "profile.mute" })),
         mute_svg = if f.is_muted { SVG_MUTED } else { SVG_SOUND },
-        remove = escape_html(&t("profile.removeFriend")),
+        more = escape_html(&t("friends.more")),
     )
 }
 
@@ -186,11 +236,15 @@ pub fn render_friends() {
                     format!(
                         r#"<li class="invite-item"><div style="font-size: 13px;"><b>{}</b><br><span class="muted">{}</span></div>
 <div class="invite-actions">
-<button class="icon-btn sm" style="background: rgba(16, 185, 129, 0.2); color: #6ee7b7; border-color: rgba(16, 185, 129, 0.3);" data-invite-act="accept" data-idx="{i}" title="Kabul Et">✓</button>
-<button class="icon-btn sm" style="background: rgba(239, 68, 68, 0.2); color: #fca5a5; border-color: rgba(239, 68, 68, 0.3);" data-invite-act="reject" data-idx="{i}" title="Reddet">✕</button>
+<button class="icon-btn sm" style="background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, transparent);" data-invite-act="accept" data-idx="{i}" title="{accept}" aria-label="{accept}">{}</button>
+<button class="icon-btn sm" style="background: color-mix(in srgb, var(--danger) 18%, transparent); color: var(--danger); border-color: color-mix(in srgb, var(--danger) 35%, transparent);" data-invite-act="reject" data-idx="{i}" title="{reject}" aria-label="{reject}">{}</button>
 </div></li>"#,
                         escape_html(&r.name),
-                        escape_html(&r.id)
+                        escape_html(&r.id),
+                        crate::shell::ui::icon_stroke("check", 16, 2.5),
+                        crate::shell::ui::icon_stroke("x", 16, 2.5),
+                        accept = escape_html(&t("friends.accept")),
+                        reject = escape_html(&t("friends.reject")),
                     )
                 })
                 .collect::<String>(),
@@ -268,27 +322,36 @@ pub fn show_friend_profile(fid: &str, anchor: Option<web_sys::Element>) {
 }
 
 pub fn toggle_mute_friend(fid: &str) {
-    let ok = state::with_mut(|s| match s.friends.get_mut(fid) {
-        Some(f) => {
-            f.is_muted = !f.is_muted;
-            true
-        }
-        None => false,
+    let hit = state::with_mut(|s| {
+        let f = s.friends.get_mut(fid)?;
+        f.is_muted = !f.is_muted;
+        Some((f.is_muted, if f.name.is_empty() { fid.to_string() } else { f.name.clone() }))
     });
-    if ok {
+    if let Some((muted, name)) = hit {
         crate::accounts::save_profile();
+        toast::show(&tv(if muted { "friends.mutedToast" } else { "friends.unmutedToast" }, &[("name", &name)]), Kind::Info);
     }
 }
 
+/// Kendi onayını sorar. Kişi yerel "Çıkarılanlar" listesine düşer; ortak
+/// gruplara dokunulmaz (grup trafiği arkadaşlıktan bağımsızdır).
 pub async fn remove_friend(id: &str) {
-    if modals::confirm("⚠️ Arkadaşlıktan Çıkar", "Bu kişiyi arkadaşlıktan çıkarmak istediğine emin misin?").await {
-        state::with_mut(|s| {
-            s.friends.shift_remove(id);
-        });
-        crate::accounts::save_profile();
-        if let Some(c) = state::global_mqtt() {
-            c.unsubscribe(&format!("teamsync/user/{id}/presence"));
-        }
+    let name_of = || state::with(|s| s.friends.get(id).map(|f| if f.name.is_empty() { id.to_string() } else { f.name.clone() }));
+    let Some(name) = name_of() else { return };
+    if !modals::confirm(&t("friends.removeTitle"), &tv("friends.removeConfirm", &[("name", &name)])).await {
+        return;
+    }
+    let Some(f) = state::with_mut(|s| s.friends.shift_remove(id)) else { return };
+    if !f.temporary {
+        crate::shell::friends::record_removed(id, &name, f.avatar.as_deref());
+    }
+    crate::dm::leave_dm(id);
+    crate::accounts::save_profile();
+    if let Some(c) = state::global_mqtt() {
+        c.unsubscribe(&format!("teamsync/user/{id}/presence"));
+    }
+    if !f.temporary {
+        toast::show(&tv("friends.removedToast", &[("name", &name)]), Kind::Info);
     }
 }
 
@@ -298,7 +361,7 @@ fn publish_join_event(target: &str, payload: &Value) -> bool {
     }
     match state::global_mqtt() {
         Some(c) if c.connected() => {
-            c.publish(&format!("teamsync/user/{target}/events"), &payload.to_string(), crate::mqtt::PubOpts::QOS1);
+            state::publish_user_event(target, payload, true);
             true
         }
         _ => false,
@@ -317,7 +380,11 @@ pub fn request_join_room(fid: &str) {
         return;
     }
     let req = state::with(|s| json!({ "type": "room_join_request", "id": s.friend_id, "name": s.my_name }));
-    state::with_mut(|s| s.pending_join_target = Some((fid.to_string(), dom::now())));
+    let from_room = state::with_mut(|s| {
+        s.pending_join_target = Some((fid.to_string(), dom::now()));
+        s.room.clone()
+    });
+    JOIN_FROM_ROOM.with(|r| *r.borrow_mut() = from_room);
     let attempts = std::rc::Rc::new(Cell::new(0u32));
     let target = fid.to_string();
     let publish = move || {
@@ -386,17 +453,25 @@ pub fn accept_invite(idx: usize) {
         return;
     }
     state::with_mut(|s| {
-        s.friends.insert(req.id.clone(), Friend { name: req.name.clone(), ..Default::default() });
-        s.friend_requests.remove(idx);
+        // Kayıt zaten varsa sessize alma, resim ve kullanıcı adı korunur.
+        let f = s.friends.entry(req.id.clone()).or_default();
+        f.name = req.name.clone();
+        f.online = false;
+        f.temporary = false;
+        s.friend_requests.retain(|r| r.id != req.id);
     });
+    crate::shell::friends::set_rejected(&req.id, false);
     crate::accounts::save_profile();
     let from = req.id.clone();
     dom::spawn(async move {
         crate::presence::friend_request_rpc("respond_friend_request", json!({ "p_from": from, "p_accept": true })).await;
     });
     if let Some(c) = state::global_mqtt().filter(|c| c.connected()) {
-        let msg = state::with(|s| json!({ "type": "friend_accepted", "id": s.friend_id, "name": s.my_name }));
-        c.publish(&format!("teamsync/user/{}/events", req.id), &msg.to_string(), crate::mqtt::PubOpts::QOS1);
+        let mut msg = state::with(|s| json!({ "type": "friend_accepted", "id": s.friend_id, "name": s.my_name }));
+        if let Some(m) = msg.as_object_mut() {
+            m.extend(crate::space::dm_e2ee::presence_fields());
+        }
+        state::publish_user_event(&req.id, &msg, true);
         c.subscribe(&format!("teamsync/user/{}/presence", req.id), 0);
     }
     toast::show(&format!("{} {}", req.name, t("toast.becameFriends")), Kind::Ok);
@@ -404,9 +479,8 @@ pub fn accept_invite(idx: usize) {
 
 pub fn reject_invite(idx: usize) {
     let Some(req) = state::with(|s| s.friend_requests.get(idx).cloned()) else { return };
-    state::with_mut(|s| {
-        s.friend_requests.remove(idx);
-    });
+    crate::shell::friends::set_rejected(&req.id, true);
+    state::with_mut(|s| s.friend_requests.retain(|r| r.id != req.id));
     crate::accounts::save_profile();
     dom::spawn(async move {
         crate::presence::friend_request_rpc("respond_friend_request", json!({ "p_from": req.id, "p_accept": false })).await;
@@ -429,7 +503,7 @@ pub fn send_server_invite(fid: &str) {
         Some(c) if c.connected() => {
             LAST_INVITE_SENT.with(|l| l.set(now));
             let msg = state::with(|s| json!({ "type": "server_invite_received", "id": s.friend_id, "name": s.my_name, "roomId": s.room, "password": s.password }));
-            c.publish(&format!("teamsync/user/{fid}/events"), &msg.to_string(), crate::mqtt::PubOpts::default());
+            state::publish_user_event(fid, &msg, false);
             toast::show(&t("toast.inviteSent"), Kind::Ok);
         }
         _ => toast::show(&t("toast.connectionIssue"), Kind::Warn),
@@ -462,30 +536,58 @@ pub fn render_server_friends() {
 }
 
 pub async fn add_friend_clicked() {
-    let target = dom::value("friend-id-input").trim().to_uppercase();
-    let fail = |key: &str| {
-        crate::shell::friends::add_friend_error(&t(key));
+    use crate::shell::friends as page;
+    let target = page::normalize_id(&dom::value("friend-id-input"));
+    if !target.is_empty() && dom::value("friend-id-input") != target {
+        dom::set_value("friend-id-input", &target);
+    }
+    let fail = |text: String, action: Option<page::AddAction>| {
+        page::show_add_message(&text, "error", action);
+        // Form gizliyken (kart üzerinden tetiklenince) hata sessizce kaybolmasın.
         if !dom::by_id("add-friend-msg").is_some_and(|m| m.offset_parent().is_some()) {
-            toast::show(&t(key), Kind::Warn);
+            toast::show(&text, Kind::Warn);
         }
     };
-    if target.is_empty() || target == state::friend_id() || !crate::util::is_valid_friend_event_id(&target) {
-        return fail("friends.errorValidId");
+    if target.is_empty() {
+        return fail(t("friends.errorEmpty"), None);
+    }
+    if target == state::friend_id() {
+        return fail(t("friends.errorSelf"), None);
+    }
+    if !crate::util::is_valid_friend_event_id(&target) {
+        let chars_ok = target.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        return fail(t(if chars_ok { "friends.errorValidId" } else { "friends.errorChars" }), None);
+    }
+    if is_blocked(&target) {
+        return fail(t("friends.blockedNoAdd"), Some(page::AddAction { act: "unblock", fid: &target, label: t("friends.unblock") }));
     }
     if state::is_friend(&target) {
-        return fail("friends.errorAlreadyFriend");
+        return fail(t("friends.errorAlreadyFriend"), None);
+    }
+    let pending = || Some(page::AddAction { act: "pending", fid: "", label: t("friends.viewPending") });
+    let incoming = state::with(|s| s.friend_requests.iter().find(|r| r.id == target).map(|r| r.name.clone()));
+    if let Some(name) = incoming {
+        let name = if name.is_empty() { target.clone() } else { name };
+        return fail(tv("friends.errorIncoming", &[("name", &name)]), pending());
     }
     let Some(btn) = dom::by_id_as::<web_sys::HtmlButtonElement>("btn-add-friend") else { return };
     if btn.disabled() {
         return;
     }
     btn.set_disabled(true);
+    dom::set_attr(&btn, "aria-busy", "true");
+    page::show_add_message(&t("friends.sending"), "loading", None);
     let err = crate::presence::deliver_friend_request(&target).await;
     btn.set_disabled(false);
+    dom::remove_attr(&btn, "aria-busy");
     match err.as_deref() {
-        Some("toast.waitingForConnection") => toast::show(&t("toast.waitingForConnection"), Kind::Warn),
-        Some(k) => fail(k),
+        Some("toast.waitingForConnection") => {
+            page::show_add_message(&t("friends.errorOffline"), "warn", None);
+            toast::show(&t("toast.waitingForConnection"), Kind::Warn);
+        }
+        Some(k) => fail(t(k), None),
         None => {
+            page::show_add_message(&tv("friends.requestSentTo", &[("id", &target)]), "ok", pending());
             toast::show(&t("toast.friendRequestSent"), Kind::Ok);
             dom::set_value("friend-id-input", "");
             dom::hide_id("step-add-friend");

@@ -38,8 +38,7 @@ fn build_card_volume_box(peer_id: &str, chan: Channel) -> HtmlElement {
     vb.set_class_name(if screen { "vcard-vol vcard-vol-screen" } else { "vcard-vol" });
     if screen {
         vb.set_title("Ekran (sistem) sesi — mikrofondan bağımsız");
-        let tag = dom::create_with("span", "vcard-vol-tag", "");
-        dom::set_text(&tag, "🖥");
+        let tag = dom::create_with("span", "vcard-vol-tag", &crate::shell::ui::icon("monitor", 14));
         let _ = vb.append_child(&tag);
     }
     let tag = |el: &HtmlElement, role: &str| {
@@ -117,7 +116,7 @@ pub fn add_video_card(peer_id: &str, peer_name: &str, video: &HtmlVideoElement, 
         }
         // "watching → one click to control": the button sits on the screen.
         if is_screen {
-            let b = dom::create_with("button", "vcard-ctrl-btn", "🖱️ <span>Denetle</span>");
+            let b = dom::create_with("button", "vcard-ctrl-btn", &format!("{} <span>Denetle</span>", crate::shell::ui::icon("mousePointer", 14)));
             dom::set_attr(&b, "type", "button");
             dom::set_attr(&b, "data-ctrl", peer_id);
             let p = peer_id.to_string();

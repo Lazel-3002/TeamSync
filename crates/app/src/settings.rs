@@ -2,27 +2,32 @@
 //! window theme, app language, diagnostics flag). Same file and keys as the
 //! Electron build.
 
-use crate::paths;
+use crate::{paths, store};
 use serde_json::{Map, Value};
-use std::fs;
+
+const FILE: &str = "settings.json";
 
 pub fn read() -> Map<String, Value> {
-    fs::read_to_string(paths::get().base_file("settings.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
+    read_in(&paths::get().base)
 }
 
-pub fn write(map: &Map<String, Value>) -> bool {
-    let text = serde_json::to_string_pretty(&Value::Object(map.clone())).unwrap_or_else(|_| "{}".into());
-    fs::write(paths::get().base_file("settings.json"), text).is_ok()
+fn read_in(base: &std::path::Path) -> Map<String, Value> {
+    store::load_json(&base.join(FILE), Value::is_object).good().and_then(|v| v.as_object().cloned()).unwrap_or_default()
 }
 
 pub fn update(f: impl FnOnce(&mut Map<String, Value>)) -> bool {
-    let mut m = read();
-    f(&mut m);
-    write(&m)
+    let base = &paths::get().base;
+    let file = base.join(FILE);
+    store::exclusive(base, || {
+        let mut map = match store::load_json(&file, Value::is_object) {
+            store::Loaded::Good(v) => v.as_object().cloned().unwrap_or_default(),
+            store::Loaded::Busy => return false,
+            _ => Map::new(),
+        };
+        f(&mut map);
+        let text = serde_json::to_string_pretty(&Value::Object(map)).unwrap_or_else(|_| "{}".into());
+        store::save_json(&file, &text, Value::is_object).is_ok()
+    })
 }
 
 pub fn hardware_acceleration() -> bool {
@@ -56,7 +61,7 @@ pub fn dns_servers(provider: &str) -> &'static [&'static str] {
 /// Window background per personal theme (matches `--bg-dark` in style.css).
 pub fn theme_bg(theme: &str) -> Option<&'static str> {
     match theme {
-        "aurora" => Some("#0f172a"),
+        "aurora" => Some("#20162b"),
         "black" => Some("#0a0a0c"),
         "navy" => Some("#081426"),
         "white" => Some("#f3f6fb"),
@@ -88,8 +93,13 @@ pub fn parse_hex(c: &str) -> (u8, u8, u8) {
     (p(1), p(3), p(5))
 }
 
+/// Usable before `paths::init` has finished.
+pub fn is_turkish(base: &std::path::Path) -> bool {
+    read_in(base).get("appLanguage").and_then(|v| v.as_str()) == Some("tr")
+}
+
 pub fn app_language() -> &'static str {
-    if read().get("appLanguage").and_then(|v| v.as_str()) == Some("tr") {
+    if is_turkish(&paths::get().base) {
         "tr"
     } else {
         "en"

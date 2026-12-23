@@ -1,4 +1,4 @@
-# 🎙️ TeamSync
+# 🎙️ Kankord
 
 🚀 Discord arayüzü tanıdıklığında, tamamen merkeziyetsiz (P2P) çalışan sunucusuz bir sesli/görüntülü/ekran paylaşımı ve uzaktan kontrol uygulaması. Ortada verilerinizi saklayan şirketler veya sunucu maliyetleri yok; kullanıcılar doğrudan birbirine bağlanır. Güvenli, hafif ve tamamen gizlilik odaklı modern bir alternatif! Sunucusuz ve websiz (tarayıcı gerektirmez) native masaüstü uygulamasıdır.
 
@@ -10,10 +10,15 @@ sunucularda ve DM'lerde buluşulur. Ayrıntılar: [RUST_REWRITE.md](RUST_REWRITE
 
 **[En son sürümü indir →](https://github.com/Lazel-3002/TeamSync/releases/latest)**
 
-- Windows 64-bit · `TeamSync-Setup-<sürüm>.exe`
+- Windows 64-bit · `Kankord-Setup-<sürüm>.exe`
 - Kurulum tek tıkla tamamlanır, yönetici izni gerekmez.
 - Uygulama yeni sürümleri kendisi indirip kurar. 1.x sürümleri de 2.0'a kendiliğinden
-  geçer; eski Electron kurulumu kaldırılır, hesaplar ve ayarlar korunur.
+  geçer; eski Electron kurulumu kaldırılır. Hesaplar aynen kullanılır; arkadaşlar,
+  mesajlar, sunucular, ayarlar ve medya ilk açılışta bir kez yeni sürüme aktarılır
+  (eski dosyalar silinmez). Yalnızca mikrofon ve hoparlör seçimi yeniden yapılır.
+
+Uygulamanın görünen adı Kankord'dur; eski adları TeamSync ve SkyBuddi'dir. TeamSync iç adlarda bilerek durur
+(`TeamSync.exe`, `%APPDATA%\TeamSync`, `teamsync://` bağlantıları, bu depo).
 
 ## ⚡ Geliştirme
 
@@ -77,7 +82,7 @@ hesap, API anahtarı veya internet bağlantısı gerekmez. AudioWorklet başlat�
 
 ## Proje Yapısı
 
-- `crates/app` — native kabuk (`teamsync.exe`): pencereler, tepsi, kısayollar, uzaktan
+- `crates/app` — native kabuk (`teamsync.exe`): pencereler, 1.x verisinin aktarılması, tepsi, kısayollar, uzaktan
   kontrol, güncelleyici, paylaşılan tarayıcı + reklam engelleyici, ağ teşhisi
 - `crates/ui` — WebAssembly'ye derlenen arayüz (eski `renderer.js` ve `js/**`)
 - `crates/core` — saf mantık: şifreleme, MQTT kodlayıcı, hesap kodları, sunucu durumu,
@@ -86,7 +91,7 @@ hesap, API anahtarı veya internet bağlantısı gerekmez. AudioWorklet başlat�
 - `crates/xtask` — derleme, paketleme, uçtan uca testler, i18n denetimi
 - `web/` — arayüz işaretlemesi, stiller ve görseller
 - `resources/` — dil katalogları, emoji kısa kodları, bilinen oyunlar listesi
-- `supabase/` — veritabanı şeması
+- `supabase/` — veritabanı şeması (Supabase SQL düzenleyicisinde bir kez çalıştırılır)
 - `docs/` — tanıtım sayfası
 - `tools/i18n/` — çeviri taslağı araçları
 

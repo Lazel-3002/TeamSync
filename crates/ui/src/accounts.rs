@@ -9,15 +9,37 @@ use crate::state::{self, Friend, FriendRequest};
 use crate::storage;
 use crate::supabase;
 use crate::toast::{self, Kind};
-use crate::util::{escape_html, safe_avatar_url};
+use crate::shell::ui::icon;
+use crate::util::{escape_html, safe_avatar_ref, safe_avatar_url};
 use indexmap::IndexMap;
 use serde_json::{json, Value};
+use std::cell::{Cell, RefCell};
+use teamsync_core::account_rules as rules;
 
 const DEVICE_ACCOUNTS_KEY: &str = "teamsync_device_accounts";
 const ACTIVE_SLOT_KEY: &str = "teamsync_active_slot";
 const DEFAULT_ACCOUNT_KEY: &str = "teamsync_default_account";
+/// Bu cihazda şimdiye dek açılmış en yüksek yerel yuva.
+const SLOT_HIGH_KEY: &str = "teamsync_device_slot_high";
 pub const MAX_DEVICE_ACCOUNTS: usize = 3;
 pub const IMPORTED_SLOT_BASE: u32 = 1000;
+
+struct UsernameStep {
+    user_id: String,
+    profile: Value,
+    slot: Option<u32>,
+}
+
+thread_local! {
+    /// Sunucuyla son eşitlenen arkadaş kimlikleri.
+    static SYNC_BASE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    static CLOUD_BUSY: Cell<bool> = const { Cell::new(false) };
+    static CLOUD_AGAIN: Cell<bool> = const { Cell::new(false) };
+    static UNAME: RefCell<Option<UsernameStep>> = const { RefCell::new(None) };
+    static UNAME_TIMER: Cell<i32> = const { Cell::new(0) };
+    static UNAME_SEQ: Cell<u32> = const { Cell::new(0) };
+    static UNAME_BUSY: Cell<bool> = const { Cell::new(false) };
+}
 
 pub fn is_imported_slot(slot: u32) -> bool {
     slot >= IMPORTED_SLOT_BASE
@@ -27,6 +49,13 @@ pub fn is_imported_slot(slot: u32) -> bool {
 
 pub async fn legacy_accounts() -> Vec<Value> {
     bridge::load_accounts().await.as_array().cloned().unwrap_or_default()
+}
+
+/// "Eski tip" listesine girecek kayıt: sunucuya taşınmış profilin yedeği ve
+/// sunucu hesabının yerel yansıması hariç.
+fn is_listed_legacy(acc: &Value) -> bool {
+    let set = |k: &str| acc[k].as_bool().unwrap_or(false);
+    acc["id"].as_str().is_some_and(|i| !i.is_empty()) && !set("migrated") && !set("cloudMirror")
 }
 
 async fn save_legacy_accounts(list: &[Value]) {
@@ -40,6 +69,15 @@ pub async fn update_account_in_list(profile: &Value) {
     let is_default = idx.map(|i| accounts[i]["isDefault"].as_bool().unwrap_or(false)).unwrap_or(false);
     let mut data = profile.clone();
     data["isDefault"] = json!(is_default);
+    let old = idx.map(|i| accounts[i].clone()).unwrap_or_default();
+    let migrated = old["migrated"].as_bool().unwrap_or(false);
+    if migrated {
+        data["migrated"] = json!(true);
+        data["migratedAt"] = old["migratedAt"].clone();
+    }
+    if state::with(|s| s.account_kind == "cloud") || (old["cloudMirror"].as_bool().unwrap_or(false) && !migrated) {
+        data["cloudMirror"] = json!(true);
+    }
     match idx {
         Some(i) => accounts[i] = data,
         None => accounts.push(data),
@@ -69,6 +107,22 @@ fn requests_from(v: &Value) -> Vec<FriendRequest> {
     serde_json::from_value(v.clone()).unwrap_or_default()
 }
 
+fn set_sync_base(ids: Vec<String>) {
+    SYNC_BASE.with(|b| *b.borrow_mut() = Some(ids));
+}
+
+fn friend_ids() -> Vec<String> {
+    state::with(|s| s.friends.keys().cloned().collect())
+}
+
+/// Zaten arkadaş olanın isteği listede (ve öbür cihazdan gelen kayıtta) kalmasın.
+fn drop_handled_requests() {
+    state::with_mut(|s| {
+        let friends = &s.friends;
+        s.friend_requests.retain(|r| friends.get(&r.id).is_none_or(|f| f.temporary));
+    });
+}
+
 fn friends_json() -> Value {
     state::with(|s| serde_json::to_value(&s.friends).unwrap_or(json!({})))
 }
@@ -93,7 +147,7 @@ fn show_profile_header() {
     dom::set_text_id("display-name", &name);
     dom::set_text_id("my-friend-id", &fid);
     let img = dom::by_id_as::<web_sys::HtmlImageElement>("my-avatar-img");
-    match (avatar.filter(|a| !a.is_empty()), img) {
+    match (avatar.map(|a| safe_avatar_url(&a)).filter(|a| !a.is_empty()), img) {
         (Some(a), Some(img)) => {
             img.set_src(&a);
             dom::set_display(&img, "block");
@@ -108,10 +162,20 @@ fn show_profile_header() {
     }
 }
 
-fn show_action_step() {
-    for id in ["step-auth", "step-accounts", "step-name"] {
+fn hide_login_steps() {
+    for id in ["step-auth", "step-accounts", "step-name", "step-username"] {
         dom::hide_id(id);
     }
+}
+
+fn render_my_username() {
+    let u = state::with(|s| s.my_username.clone());
+    dom::set_text_id("my-username", &if u.is_empty() { String::new() } else { format!("@{u}") });
+    dom::class_id("my-username", "hidden", u.is_empty());
+}
+
+fn show_action_step() {
+    hide_login_steps();
     dom::show_id("step-action");
     if let Some(c) = dom::qs(".login-card") {
         dom::add_class(&c, "expanded");
@@ -121,13 +185,17 @@ fn show_action_step() {
 pub fn login_with_legacy(acc: &Value) {
     state::with_mut(|s| {
         s.account_kind = "legacy".into();
+        s.my_username.clear();
+        s.account_slot = None;
         s.my_name = acc["name"].as_str().unwrap_or("").to_string();
         s.friend_id = acc["id"].as_str().unwrap_or("").to_string();
-        s.my_avatar = Some(safe_avatar_url(acc["avatar"].as_str().unwrap_or(""))).filter(|a| !a.is_empty());
+        s.my_avatar = Some(safe_avatar_ref(acc["avatar"].as_str().unwrap_or(""))).filter(|a| !a.is_empty());
         s.my_avatar_hash = acc["avatarHash"].as_str().map(str::to_string);
         s.friends = friends_from(&acc["friends"]);
         s.friend_requests = requests_from(&acc["requests"]);
     });
+    crate::dm::switch_dm_account();
+    render_my_username();
     if !acc["profileExt"].is_null() {
         crate::shell::profile::import_ext(&acc["profileExt"]);
     }
@@ -136,6 +204,14 @@ pub fn login_with_legacy(acc: &Value) {
     show_action_step();
     crate::friends::render_friends();
     crate::presence::setup_global_mqtt();
+}
+
+fn shown_name(acc: &Value) -> String {
+    acc["name"].as_str().filter(|n| !n.is_empty()).map_or_else(|| t("accpick.anon"), str::to_string)
+}
+
+async fn confirm_delete(acc: &Value) -> bool {
+    crate::modals::confirm(&t("accpick.delete"), &tv("accpick.deleteConfirm", &[("name", &shown_name(acc))])).await
 }
 
 /// Offline/E2E first run: the classic legacy account list or the name step.
@@ -154,18 +230,20 @@ pub async fn render_accounts_list() {
         row.set_class_name("account-row");
         let avatar = safe_avatar_url(acc["avatar"].as_str().unwrap_or(""));
         let avatar_html = if avatar.is_empty() {
-            "<div class=\"account-row-avatar\">👤</div>".to_string()
+            format!("<div class=\"account-row-avatar\">{}</div>", icon("user", 20))
         } else {
             format!("<img class=\"account-row-avatar\" src=\"{}\" />", escape_html(&avatar))
         };
         row.set_inner_html(&format!(
             r#"{avatar_html}<div class="account-row-info"><div class="account-row-name">{}</div><div class="account-row-id">{}</div></div>
-<div class="account-row-actions"><label class="account-row-checkbox-label"><input type="checkbox" class="default-chk" {} /> Otomatik</label>
-<button class="account-row-delete-btn" title="Hesabı Sil">{}</button></div>"#,
+<div class="account-row-actions"><label class="account-row-checkbox-label"><input type="checkbox" class="default-chk" {} /> {}</label>
+<button class="account-row-delete-btn" type="button" title="{del}" aria-label="{del}">{}</button></div>"#,
             escape_html(acc["name"].as_str().unwrap_or("")),
             escape_html(acc["id"].as_str().unwrap_or("")),
             if acc["isDefault"].as_bool().unwrap_or(false) { "checked" } else { "" },
-            trash_icon_svg()
+            escape_html(&t("accpick.auto")),
+            icon("trash", 16),
+            del = escape_html(&t("accpick.delete"))
         ));
         if let Some(label) = dom::qs_in(&row, ".account-row-checkbox-label") {
             dom::on_el(&label, "click", |e| dom::stop(&e));
@@ -197,8 +275,7 @@ pub async fn render_accounts_list() {
                 dom::stop(&e);
                 let acc = acc2.clone();
                 dom::spawn(async move {
-                    let msg = format!("\"{}\" hesabını bu cihazdan silmek istediğinize emin misiniz?", acc["name"].as_str().unwrap_or(""));
-                    if crate::modals::confirm("⚠️ Hesabı Sil", &msg).await {
+                    if confirm_delete(&acc).await {
                         delete_legacy_account(acc["id"].as_str().unwrap_or("")).await;
                         render_accounts_list().await;
                     }
@@ -252,8 +329,11 @@ pub fn profile_json() -> Value {
 
 /// Local copy + accounts.json + (cloud accounts) the Supabase profile row.
 pub fn save_profile() {
+    drop_handled_requests();
     let data = profile_json();
     storage::set_json("teamsync_profile", &data);
+    // Eski tip hesap açıkken bulut hesabına ve cihaz listesine yazılmaz: önceki
+    // oturumdan kalan Supabase oturumu başka bir hesaba ait olabilir.
     let cloud = state::with(|s| s.account_kind == "cloud");
     if cloud {
         sync_active_device_account();
@@ -261,21 +341,80 @@ pub fn save_profile() {
     crate::friends::render_friends();
     dom::spawn(async move {
         update_account_in_list(&data).await;
-        if cloud && supabase::available() {
-            if let Some(uid) = supabase::user_id().await {
-                let patch = json!({
-                    "name": data["name"],
-                    "avatar": data["avatar"],
-                    "friends": data["friends"],
-                    "requests": data["requests"],
-                    "updated_at": iso_now(),
-                });
-                if let Err(e) = supabase::from("profiles").eq("id", &uid).update(patch).await {
-                    crate::error!("Supabase profile sync error: {e}");
+        if cloud && supabase::available() && data["id"] == state::friend_id().as_str() {
+            queue_cloud_save().await;
+        }
+    });
+}
+
+/// Üst üste binen kayıtlar birbirini geri almasın: tek tek yazılır, kayıt
+/// sürerken gelen çağrılar ardından TEK bir kayıt daha başlatır.
+async fn queue_cloud_save() {
+    CLOUD_AGAIN.with(|c| c.set(true));
+    if CLOUD_BUSY.with(|c| c.replace(true)) {
+        return;
+    }
+    while CLOUD_AGAIN.with(|c| c.replace(false)) {
+        push_cloud_profile().await;
+    }
+    CLOUD_BUSY.with(|c| c.set(false));
+}
+
+async fn push_cloud_profile() {
+    let owner = state::friend_id();
+    // Her beklemeden sonra bakılır: iki hesabın arkadaşları karışmasın.
+    let stale = || state::with(|s| s.friend_id != owner || s.account_kind != "cloud");
+    if owner.is_empty() || stale() {
+        return;
+    }
+    let Some(uid) = supabase::user_id().await else { return };
+    match supabase::from("profiles").eq("id", &uid).single("friends,friend_id").await {
+        Ok(row) => {
+            // Oturum, kimlik değişmeden önce öbür hesaba geçmiş olabilir.
+            if stale() || row["friend_id"].as_str().is_some_and(|f| !f.is_empty() && f != owner) {
+                return;
+            }
+            if let Some(map) = row["friends"].as_object() {
+                let server: Vec<String> = map.keys().cloned().collect();
+                let (drop, add) = SYNC_BASE.with(|b| rules::merge_ids(b.borrow().as_deref(), &server, &friend_ids()));
+                if !drop.is_empty() || !add.is_empty() {
+                    let mut incoming = friends_from(&row["friends"]);
+                    state::with_mut(|s| {
+                        s.friends.retain(|k, _| !drop.contains(k));
+                        for id in add {
+                            if let Some(f) = incoming.shift_remove(&id) {
+                                s.friends.insert(id, f);
+                            }
+                        }
+                    });
+                    drop_handled_requests();
+                    storage::set_json("teamsync_profile", &profile_json());
+                    crate::friends::render_friends();
                 }
             }
         }
+        Err(e) => crate::warn!("cloud friend list could not be read: {e}"),
+    }
+    if stale() {
+        return;
+    }
+    drop_handled_requests();
+    // Taban GÖNDERİLEN listedir: yazma sürerken yapılan çıkarma geri gelmesin.
+    let sent = friend_ids();
+    let (name, requests) = state::with(|s| (s.my_name.clone(), s.friend_requests.clone()));
+    // Resim verisi sunucuya asla yazılmaz (`server_safe`).
+    let row = json!({
+        "name": name,
+        "avatar": crate::profile_media::server_avatar(),
+        "friends": friends_json(),
+        "requests": requests,
+        "updated_at": iso_now(),
     });
+    match supabase::from("profiles").eq("id", &uid).update(crate::profile_media::server_safe(&row, "profiles")).await {
+        Ok(()) if !stale() => set_sync_base(sent),
+        Ok(()) => {}
+        Err(e) => crate::error!("Supabase profile sync error: {e}"),
+    }
 }
 
 pub fn iso_now() -> String {
@@ -311,6 +450,21 @@ fn slot_of(a: &Value) -> Option<u32> {
 
 pub fn active_slot() -> u32 {
     storage::get(ACTIVE_SLOT_KEY).and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0)
+}
+
+/// Bu oturumun slotu: girişte doğrulanan (JS state.deviceSlot), yoksa etkin slot.
+pub fn current_slot() -> u32 {
+    state::with(|s| s.account_slot).unwrap_or_else(active_slot)
+}
+
+fn slot_high() -> Option<u32> {
+    storage::get(SLOT_HIGH_KEY).and_then(|s| s.trim().parse().ok())
+}
+
+fn remember_slot_used(slot: u32) {
+    if !is_imported_slot(slot) && slot_high().is_none_or(|h| h < slot) {
+        storage::try_set(SLOT_HIGH_KEY, &slot.to_string());
+    }
 }
 
 fn default_account() -> Option<Value> {
@@ -369,29 +523,44 @@ fn upsert_device_account(slot: u32, patch: Value) {
 
 pub fn sync_active_device_account() {
     let (n, a, i) = state::with(|s| (s.my_name.clone(), s.my_avatar.clone(), s.friend_id.clone()));
-    upsert_device_account(active_slot(), json!({ "name": n, "avatar": a, "id": i }));
+    upsert_device_account(current_slot(), json!({ "name": n, "avatar": a, "id": i }));
 }
 
 /// Accounts of this device for the settings panel.
 pub async fn list_for_settings() -> Vec<Value> {
     let (kind, fid) = state::with(|s| (s.account_kind.clone(), s.friend_id.clone()));
-    let active = active_slot();
-    let device: Vec<Value> = device_accounts()
+    let active = current_slot();
+    let all: Vec<Value> = device_accounts()
         .iter()
         .map(|a| {
             let slot = slot_of(a).unwrap_or(0);
             json!({
+                "slot": slot,
                 "name": a["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("Anonim"),
                 "id": a["id"].as_str().unwrap_or(""),
                 "kind": if is_imported_slot(slot) { "code" } else { "local" },
+                "lastUsed": a["lastUsed"].as_f64().unwrap_or(0.0),
                 "active": kind == "cloud" && slot == active,
             })
         })
         .collect();
-    let mut out = device.clone();
+    // Aynı kimlik iki yuvada görünüyorsa tek satır: etkin olan, yoksa en son
+    // kullanılan. Öteki yuvanın verisine dokunulmaz.
+    let mut out: Vec<Value> = Vec::new();
+    for row in &all {
+        match out.iter().position(|d| d["id"] == row["id"] && row["id"] != "") {
+            None => out.push(row.clone()),
+            Some(i) => {
+                let is_active = |v: &Value| v["active"].as_bool().unwrap_or(false);
+                if is_active(row) || (!is_active(&out[i]) && row["lastUsed"].as_f64() > out[i]["lastUsed"].as_f64()) {
+                    out[i] = row.clone();
+                }
+            }
+        }
+    }
     for acc in legacy_accounts().await {
         let id = acc["id"].as_str().unwrap_or("");
-        if id.is_empty() || device.iter().any(|d| d["id"].as_str() == Some(id)) {
+        if !is_listed_legacy(&acc) || all.iter().any(|d| d["id"].as_str() == Some(id)) {
             continue;
         }
         out.push(json!({ "name": acc["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("Anonim"), "id": id, "kind": "legacy", "active": kind == "legacy" && id == fid }));
@@ -399,8 +568,40 @@ pub async fn list_for_settings() -> Vec<Value> {
     out
 }
 
+/// Kendi başka cihazımdan gelen "bu cihazdan çıkış yap". Hesap buraya kodla
+/// eklendiyse kod da unutulur; yoksa tek tıkla yeniden girilebilirdi.
+pub async fn remote_sign_out() {
+    let slot = state::with(|s| s.account_slot);
+    if supabase::available() {
+        supabase::sign_out().await;
+    }
+    if let Some(slot) = slot.filter(|s| is_imported_slot(*s)) {
+        let left: Vec<Value> = device_accounts().into_iter().filter(|a| slot_of(a) != Some(slot)).collect();
+        save_device_accounts(&left);
+        bridge::forget_imported_account(slot).await;
+        let fid = state::friend_id();
+        if !fid.is_empty() {
+            bridge::account_identity(&fid, "delete", None).await;
+        }
+        crate::space::crypto::forget_identity();
+        if active_slot() == slot {
+            storage::remove(ACTIVE_SLOT_KEY);
+        }
+        if is_default_ref(&json!({ "type": "device", "slot": slot })) {
+            storage::remove(DEFAULT_ACCOUNT_KEY);
+        }
+    }
+    dom::hide_id("settings-modal");
+    if crate::room::in_room() {
+        crate::room::disconnect_app();
+    }
+    dom::click_id("btn-logout");
+}
+
 fn set_auth_status(msg: &str, is_error: bool) {
     if let Some(el) = dom::by_id("auth-status-text") {
+        // Kalırsa dil uygulanınca hata metninin üzerine ilk metin yazılıyordu.
+        dom::remove_attr(&el, "data-i18n");
         dom::set_text(&el, msg);
         dom::set_style(&el, "color", if is_error { "#f87171" } else { "" });
     }
@@ -419,9 +620,23 @@ pub async fn migrate_legacy_account() -> Result<u32, String> {
         return Err(t("auth.serverConfigMissing"));
     }
     let list = device_accounts();
+    if list.iter().any(|a| a["id"].as_str() == Some(fid.as_str())) {
+        return Err(t("settings.migrateAlready"));
+    }
     if list.len() >= MAX_DEVICE_ACCOUNTS {
         return Err(t("auth.accountLimit"));
     }
+    match migrate_to_cloud(&fid, &list).await {
+        Ok(slot) => Ok(slot),
+        Err(e) => {
+            // Arama sırasında açılan oturum kalırsa sonraki açılışta yanlış yuvaya yazılır.
+            supabase::sign_out().await;
+            Err(e)
+        }
+    }
+}
+
+async fn migrate_to_cloud(fid: &str, list: &[Value]) -> Result<u32, String> {
     let used: Vec<u32> = list.iter().filter_map(slot_of).collect();
     let (name, avatar, requests) = state::with(|s| (if s.my_name.is_empty() { "Anonim".to_string() } else { s.my_name.clone() }, s.my_avatar.clone(), s.friend_requests.clone()));
     let mut found: Option<(u32, String)> = None;
@@ -449,7 +664,7 @@ pub async fn migrate_legacy_account() -> Result<u32, String> {
         "id": user_id,
         "name": name,
         "friend_id": fid,
-        "avatar": avatar,
+        "avatar": avatar.clone().filter(|a| crate::profile_media::is_legacy_url(a)),
         "requests": requests,
         "updated_at": iso_now(),
     });
@@ -458,13 +673,26 @@ pub async fn migrate_legacy_account() -> Result<u32, String> {
     if !ext.is_null() {
         row["profile_ext"] = ext;
     }
-    if let Err(e) = supabase::from("profiles").upsert(row, "id").await {
+    if let Err(e) = supabase::from("profiles").upsert(crate::profile_media::server_safe(&row, "profiles"), "id").await {
         return Err(if e.code == "23505" { t("settings.migrateIdTaken") } else { e.message });
     }
-    state::with_mut(|s| s.account_kind = "cloud".into());
+    state::with_mut(|s| {
+        s.account_kind = "cloud".into();
+        s.account_slot = Some(slot);
+        s.supabase_user_id = Some(user_id.clone());
+    });
+    set_sync_base(friend_ids());
+    remember_slot_used(slot);
     storage::set(ACTIVE_SLOT_KEY, &slot.to_string());
     storage::set_json(DEFAULT_ACCOUNT_KEY, &json!({ "type": "device", "slot": slot }));
-    upsert_device_account(slot, json!({ "name": name, "avatar": avatar, "id": fid }));
+    upsert_device_account(slot, json!({ "name": name, "avatar": avatar, "id": fid, "lastUsed": dom::now_ms() }));
+    // Eski kayıt silinmez (yedek); "taşındı" diye işaretlenip listeden düşer.
+    let mut stored = legacy_accounts().await;
+    if let Some(e) = stored.iter_mut().find(|a| a["id"].as_str() == Some(fid)) {
+        e["migrated"] = json!(true);
+        e["migratedAt"] = json!(iso_now());
+        save_legacy_accounts(&stored).await;
+    }
     register_device_account(&user_id).await;
     Ok(slot)
 }
@@ -482,7 +710,7 @@ async fn register_device_account(user_id: &str) {
         "user_id": user_id,
         "friend_id": if fid.is_empty() { Value::Null } else { json!(fid) },
         "account_name": if name.is_empty() { Value::Null } else { json!(name) },
-        "kind": if is_imported_slot(active_slot()) { "code" } else { "local" },
+        "kind": if is_imported_slot(current_slot()) { "code" } else { "local" },
         "app_version": info["appVersion"],
         "device_name": info["deviceName"],
         "os_name": info["osName"],
@@ -508,8 +736,7 @@ pub async fn device_login(slot: Option<u32>, auto: bool) {
         Some(d) if d["type"] == "device" => d["slot"].as_u64().unwrap_or(0) as u32,
         _ => active_slot(),
     });
-    dom::hide_id("step-accounts");
-    dom::hide_id("step-name");
+    hide_login_steps();
     dom::show_id("step-auth");
     if !supabase::available() {
         set_auth_status(&t("auth.serverConfigMissing"), true);
@@ -522,18 +749,39 @@ pub async fn device_login(slot: Option<u32>, auto: bool) {
         };
         let email = creds["email"].as_str().unwrap_or("").to_string();
         let password = creds["password"].as_str().unwrap_or("").to_string();
-        match supabase::sign_in_with_password(&email, &password).await {
+        let mut res = supabase::sign_in_with_password(&email, &password).await;
+        // Yarıda kalmış giriş kodu yenileme: parola sunucuda değişmiş ama burada
+        // kaydedilmemiş olabilir. Yeni parola tutarsa tamamlanır, eski tuttuysa iptal.
+        if let Some(pending) = creds["pendingPassword"].as_str() {
+            match &res {
+                Ok(_) => {
+                    bridge::code_rotation(slot, "abort").await;
+                }
+                Err(e) if !e.is_unreachable() => {
+                    let retry = supabase::sign_in_with_password(&email, pending).await;
+                    if retry.is_ok() {
+                        bridge::code_rotation(slot, "commit").await;
+                        res = retry;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        match res {
             Ok(s) => Ok(Some(s)),
             Err(e) if e.is_unreachable() => Err(e),
             Err(_) => {
                 if is_imported_slot(slot) {
-                    if !device_accounts().iter().any(|a| slot_of(a) == Some(slot)) {
+                    // Daha önce çalışmış kod tutmuyorsa kaynak cihazda yenilenmiştir.
+                    let known = device_accounts().iter().any(|a| slot_of(a) == Some(slot));
+                    if !known {
                         bridge::forget_imported_account(slot).await;
                     }
-                    return Err(supabase::Error { status: 404, code: String::new(), message: t("auth.codeNotFound"), network: false });
+                    let key = if known { "net.codeExpired" } else { "auth.codeNotFound" };
+                    return Err(supabase::Error { status: 404, code: String::new(), message: t(key), network: false });
                 }
                 if auto && device_accounts().is_empty() {
-                    let legacy = legacy_accounts().await.iter().filter(|a| a["id"].as_str().is_some_and(|i| !i.is_empty())).count();
+                    let legacy = legacy_accounts().await.iter().filter(|a| is_listed_legacy(a)).count();
                     if legacy == 0 {
                         render_device_accounts().await;
                         return Ok(None);
@@ -553,7 +801,7 @@ pub async fn device_login(slot: Option<u32>, auto: bool) {
         Ok(Some(session)) => {
             storage::set(ACTIVE_SLOT_KEY, &slot.to_string());
             let uid = session["user"]["id"].as_str().unwrap_or("").to_string();
-            load_supabase_profile(&uid).await;
+            load_supabase_profile(&uid, Some(slot)).await;
         }
         Ok(None) => {}
         Err(e) => {
@@ -566,14 +814,18 @@ pub async fn device_login(slot: Option<u32>, auto: bool) {
 async fn delete_device_account(slot: u32) {
     let accounts = device_accounts();
     let Some(account) = accounts.iter().find(|a| slot_of(a) == Some(slot)).cloned() else { return };
-    let msg = format!("\"{}\" hesabını bu cihazdan silmek istediğinize emin misiniz?", account["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("Anonim"));
-    if !crate::modals::confirm("⚠️ Hesabı Sil", &msg).await {
+    if !confirm_delete(&account).await {
         return;
     }
+    remember_slot_used(slot);
     let mut remaining: Vec<Value> = accounts.into_iter().filter(|a| slot_of(a) != Some(slot)).collect();
     save_device_accounts(&remaining);
     if is_imported_slot(slot) {
         bridge::forget_imported_account(slot).await;
+        // Kodla eklenen hesabın kimlik anahtarları da bu cihazda kalmasın.
+        if let Some(id) = account["id"].as_str().filter(|i| !i.is_empty() && *i != state::friend_id()) {
+            bridge::account_identity(id, "delete", None).await;
+        }
     }
     if active_slot() == slot {
         remaining.sort_by_key(|a| slot_of(a).unwrap_or(0));
@@ -596,8 +848,7 @@ fn update_account_limit_ui(count: usize) {
 /// "Switch account": accounts opened on this device + legacy profiles.
 pub async fn render_device_accounts() {
     let Some(container) = dom::by_id("accounts-list") else { return };
-    dom::hide_id("step-auth");
-    dom::hide_id("step-name");
+    hide_login_steps();
     dom::show_id("step-accounts");
     container.set_inner_html("");
     let device = device_accounts();
@@ -605,7 +856,7 @@ pub async fn render_device_accounts() {
     let legacy: Vec<Value> = legacy_accounts()
         .await
         .into_iter()
-        .filter(|a| a["id"].as_str().is_some_and(|id| !id.is_empty() && !device.iter().any(|d| d["id"].as_str() == Some(id))))
+        .filter(|a| is_listed_legacy(a) && !device.iter().any(|d| d["id"] == a["id"]))
         .collect();
     if device.is_empty() && legacy.is_empty() {
         let empty = dom::create_with("div", "muted", "");
@@ -622,39 +873,39 @@ pub async fn render_device_accounts() {
         let slot = slot_of(&acc).unwrap_or(0);
         let default_ref = if is_device { json!({ "type": "device", "slot": slot }) } else { json!({ "type": "legacy", "id": acc["id"] }) };
         let is_default = is_default_ref(&default_ref);
-        let mut suffix: Vec<&str> = Vec::new();
+        let mut suffix: Vec<String> = Vec::new();
         if is_device && slot == active {
-            suffix.push("son kullanılan");
+            suffix.push(t("accpick.lastUsed"));
         }
         if is_default {
-            suffix.push("ana hesap");
+            suffix.push(t("accpick.main"));
         }
         let suffix = if suffix.is_empty() { String::new() } else { format!(" · {}", suffix.join(" · ")) };
         let avatar = safe_avatar_url(acc["avatar"].as_str().unwrap_or(""));
         let avatar_html = if avatar.is_empty() {
-            "<div class=\"account-row-avatar\">👤</div>".to_string()
+            format!("<div class=\"account-row-avatar\">{}</div>", icon("user", 20))
         } else {
             format!("<img class=\"account-row-avatar\" src=\"{}\" />", escape_html(&avatar))
         };
         let id_text = if !is_device {
-            format!("Eski profil · {}{suffix}", acc["id"].as_str().unwrap_or(""))
+            tv("accpick.legacy", &[("id", &acc["id"].as_str().unwrap_or(""))]) + &suffix
         } else if is_imported_slot(slot) {
-            format!("Giriş koduyla eklendi{suffix}")
+            t("accpick.imported") + &suffix
         } else {
-            format!("Bu cihazın kimliği · Hesap #{}{suffix}", slot + 1)
+            tv("accpick.deviceSlot", &[("n", &(slot + 1))]) + &suffix
         };
+        let (star, del) = (escape_html(&t(if is_default { "accpick.mainUnset" } else { "accpick.makeMain" })), escape_html(&t("accpick.delete")));
         let row = dom::create("div");
         row.set_class_name("account-row");
         row.set_inner_html(&format!(
             r#"{avatar_html}<div class="account-row-info"><div class="account-row-name">{}</div><div class="account-row-id">{}</div></div>
-<div class="account-row-actions"><button class="account-row-star-btn{}" type="button" title="{}" aria-label="Ana hesap yap">{}</button>
-<button class="account-row-delete-btn" type="button" title="Hesabı Sil" aria-label="Hesabı Sil">{}</button></div>"#,
-            escape_html(acc["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("Anonim")),
+<div class="account-row-actions"><button class="account-row-star-btn{}" type="button" title="{star}" aria-label="{star}" aria-pressed="{is_default}">{}</button>
+<button class="account-row-delete-btn" type="button" title="{del}" aria-label="{del}">{}</button></div>"#,
+            escape_html(&shown_name(&acc)),
             escape_html(&id_text),
             if is_default { " is-default" } else { "" },
-            if is_default { "Ana hesap (kaldırmak için tıkla)" } else { "Ana hesap yap" },
             star_icon_svg(is_default),
-            trash_icon_svg()
+            icon("trash", 16)
         ));
         if is_device && slot == active {
             dom::set_style(&row, "border", "1px solid var(--acc)");
@@ -677,12 +928,9 @@ pub async fn render_device_accounts() {
                 dom::spawn(async move {
                     if is_device {
                         delete_device_account(slot).await;
-                    } else {
-                        let msg = format!("\"{}\" hesabını bu cihazdan silmek istediğinize emin misiniz?", acc["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("Anonim"));
-                        if crate::modals::confirm("⚠️ Hesabı Sil", &msg).await {
-                            delete_legacy_account(acc["id"].as_str().unwrap_or("")).await;
-                            render_device_accounts().await;
-                        }
+                    } else if confirm_delete(&acc).await {
+                        delete_legacy_account(acc["id"].as_str().unwrap_or("")).await;
+                        render_device_accounts().await;
                     }
                 });
             });
@@ -703,7 +951,7 @@ pub async fn render_device_accounts() {
 pub async fn check_session(e2e_offline: bool) {
     if let Some(d) = default_account().filter(|d| d["type"] == "legacy") {
         let id = d["id"].as_str().unwrap_or("").to_string();
-        if let Some(acc) = legacy_accounts().await.into_iter().find(|a| a["id"].as_str() == Some(id.as_str())) {
+        if let Some(acc) = legacy_accounts().await.into_iter().find(|a| a["id"].as_str() == Some(id.as_str()) && is_listed_legacy(a)) {
             login_with_legacy(&acc);
             return;
         }
@@ -719,16 +967,48 @@ pub async fn check_session(e2e_offline: bool) {
         set_auth_status(&t("auth.serverConfigMissing"), true);
         return;
     }
-    match supabase::session().await {
-        Some(s) => {
-            let uid = s["user"]["id"].as_str().unwrap_or("").to_string();
-            load_supabase_profile(&uid).await;
+    let mut session = supabase::session().await;
+    // Saklı oturum sunucuda iptal edilmiş olabilir (kod yenilendi, uzaktan çıkış).
+    // Sunucu tanımıyorsa atılır, saklı kodla yeniden girilir; ağ hatasında kalır.
+    if session.is_some() {
+        if let Err(e) = supabase::fetch_user().await {
+            if !e.is_unreachable() {
+                crate::warn!("stored session rejected by the server: {e}");
+                supabase::sign_out().await;
+                session = None;
+            }
         }
+    }
+    let Some(session) = session else { return device_login(None, true).await };
+    // Sabitlenmiş ana hesap, saklı oturumdan önce gelir.
+    let pinned = default_account().filter(|d| d["type"] == "device").and_then(|d| slot_of(&d));
+    if let Some(p) = pinned.filter(|p| *p != active_slot() && device_accounts().iter().any(|a| slot_of(a) == Some(*p))) {
+        return device_login(Some(p), true).await;
+    }
+    // Oturum, "etkin yuva" işaretçisine körü körüne değil e-postasıyla eşlenir.
+    match find_slot_for_session(&session).await {
+        Some(slot) => load_supabase_profile(session["user"]["id"].as_str().unwrap_or(""), Some(slot)).await,
         None => device_login(None, true).await,
     }
 }
 
-async fn load_supabase_profile(user_id: &str) {
+async fn find_slot_for_session(session: &Value) -> Option<u32> {
+    let email = session["user"]["email"].as_str().unwrap_or("").to_lowercase();
+    if email.is_empty() {
+        return None;
+    }
+    let mut slots = vec![active_slot()];
+    slots.extend(device_accounts().iter().filter_map(slot_of).filter(|s| *s != slots[0]).collect::<Vec<_>>());
+    for s in slots {
+        let creds = bridge::get_device_credentials(s).await;
+        if creds.is_some_and(|c| c["email"].as_str().unwrap_or("").to_lowercase() == email) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+async fn load_supabase_profile(user_id: &str, slot: Option<u32>) {
     let r: Result<(), supabase::Error> = async {
         let mut res = supabase::from("profiles").eq("id", user_id).single("*").await;
         if matches!(&res, Err(e) if e.code == "PGRST116") {
@@ -738,7 +1018,7 @@ async fn load_supabase_profile(user_id: &str) {
         }
         match res {
             Ok(profile) => {
-                login_with_profile_data(&profile, user_id);
+                ensure_username_then_login(user_id, profile, slot).await;
                 Ok(())
             }
             Err(_) => {
@@ -760,10 +1040,10 @@ async fn load_supabase_profile(user_id: &str) {
                 if let Err(e) = supabase::from("profiles").insert(json!([new_profile.clone()])).await {
                     crate::warn!("profile insert failed, trying one last fetch: {e}");
                     let p = supabase::from("profiles").eq("id", user_id).single("*").await.map_err(|_| e)?;
-                    login_with_profile_data(&p, user_id);
+                    ensure_username_then_login(user_id, p, slot).await;
                     return Ok(());
                 }
-                login_with_profile_data(&new_profile, user_id);
+                ensure_username_then_login(user_id, new_profile, slot).await;
                 Ok(())
             }
         }
@@ -777,28 +1057,179 @@ async fn load_supabase_profile(user_id: &str) {
     }
 }
 
-fn login_with_profile_data(profile: &Value, user_id: &str) {
+// ---- Benzersiz kullanıcı adı + takma ad -------------------------------------
+// Bulut hesabının kullanıcı adı yoksa giriş tamamlanmadan bir kez sorulur.
+// Benzersizliği sunucu sağlar (supabase/usernames.sql). Tablo yoksa ya da
+// sunucuya ulaşılamıyorsa giriş ENGELLENMEZ, bir sonraki girişte sorulur.
+
+async fn fetch_my_username(user_id: &str) -> supabase::Result<Option<String>> {
+    let rows = supabase::from("usernames").eq("user_id", user_id).limit(1).select("username").await?;
+    Ok(rows[0]["username"].as_str().map(str::to_string))
+}
+
+async fn ensure_username_then_login(user_id: &str, profile: Value, slot: Option<u32>) {
+    let res = fetch_my_username(user_id).await;
+    let name = match res {
+        Ok(None) => {
+            state::with_mut(|s| s.my_username.clear());
+            return show_username_step(user_id, profile, slot);
+        }
+        Ok(Some(n)) => n,
+        Err(e) => {
+            crate::warn!("username could not be read, login continues: {e}");
+            String::new()
+        }
+    };
+    state::with_mut(|s| s.my_username = name);
+    login_with_profile_data(&profile, user_id, slot);
+}
+
+fn set_uname_status(text: &str, kind: &str) {
+    if let Some(el) = dom::by_id("uname-status") {
+        dom::set_text(&el, text);
+        el.set_class_name(&if kind.is_empty() { "uname-status".to_string() } else { format!("uname-status is-{kind}") });
+    }
+}
+
+fn check_username_soon() {
+    dom::clear_timeout(UNAME_TIMER.with(|c| c.get()));
+    let seq = UNAME_SEQ.with(|c| {
+        c.set(c.get() + 1);
+        c.get()
+    });
+    let v = dom::value("uname-input").trim().to_string();
+    if v.is_empty() {
+        return set_uname_status("", "");
+    }
+    if !rules::valid_username(&v) {
+        return set_uname_status(&t("uname.invalid"), "bad");
+    }
+    set_uname_status(&t("uname.checking"), "");
+    let id = dom::set_timeout(400, move || {
+        dom::spawn(async move {
+            let res = supabase::rpc("username_available", json!({ "p_name": v })).await;
+            if UNAME_SEQ.with(|c| c.get()) != seq {
+                return;
+            }
+            match res.ok().and_then(|r| r.as_bool()) {
+                Some(true) => set_uname_status(&t("uname.available"), "ok"),
+                Some(false) => set_uname_status(&t("uname.taken"), "bad"),
+                None => set_uname_status("", ""),
+            }
+        })
+    });
+    UNAME_TIMER.with(|c| c.set(id));
+}
+
+fn show_username_step(user_id: &str, profile: Value, slot: Option<u32>) {
+    let current = profile["name"].as_str().filter(|n| *n != "Anonim").unwrap_or("").to_string();
+    UNAME.with(|u| *u.borrow_mut() = Some(UsernameStep { user_id: user_id.into(), profile, slot }));
+    hide_login_steps();
+    dom::show_id("step-username");
+    dom::set_value("uname-nick", &current);
+    dom::set_value("uname-input", &rules::suggest_username(&current));
+    dom::focus_id("uname-input");
+    check_username_soon();
+}
+
+async fn submit_username() {
+    // Enter basılı tutulunca birden çok istek gitmesin.
+    if UNAME.with(|u| u.borrow().is_none()) || UNAME_BUSY.with(|b| b.get()) {
+        return;
+    }
+    let uname = dom::value("uname-input").trim().to_string();
+    if !rules::valid_username(&uname) {
+        set_uname_status(&t("uname.invalid"), "bad");
+        dom::focus_id("uname-input");
+        return;
+    }
+    let nick = dom::value("uname-nick").replace(['\r', '\n', '\t'], " ");
+    let nick = String::from_utf16_lossy(&nick.trim().encode_utf16().take(20).collect::<Vec<_>>());
+    let nick = if nick.is_empty() { uname.clone() } else { nick };
+    // Süren uygunluk denetiminin yanıtı sonucu ezmesin.
+    UNAME_SEQ.with(|c| c.set(c.get() + 1));
+    dom::clear_timeout(UNAME_TIMER.with(|c| c.get()));
+    UNAME_BUSY.with(|b| b.set(true));
+    let lock = |on: bool| {
+        if let Some(b) = dom::by_id("uname-submit") {
+            crate::js::set(b.as_ref(), "disabled", on);
+        }
+    };
+    lock(true);
+    let res = supabase::rpc("claim_username", json!({ "p_name": uname })).await;
+    match res.as_ref().map(|v| v.as_str().unwrap_or("")) {
+        Ok("taken") => {
+            set_uname_status(&t("uname.taken"), "bad");
+            dom::focus_id("uname-input");
+        }
+        Ok("invalid") => set_uname_status(&t("uname.invalid"), "bad"),
+        Ok(r @ ("ok" | "already")) => finish_username(&uname, &nick, r == "ok").await,
+        other => {
+            crate::error!("username could not be claimed: {other:?}");
+            let offline = matches!(&res, Err(e) if e.is_unreachable());
+            set_uname_status(&t(if offline { "auth.serverUnreachable" } else { "uname.failed" }), "bad");
+        }
+    }
+    UNAME_BUSY.with(|b| b.set(false));
+    lock(false);
+}
+
+async fn finish_username(uname: &str, nick: &str, claimed: bool) {
+    // "Hesap seçimine dön" bu arada basılmış olabilir.
+    let Some(UsernameStep { user_id, mut profile, slot }) = UNAME.with(|u| u.borrow_mut().take()) else { return };
+    // 'already': hesap adını başka cihazdan almış; GERÇEK ad okunur, okunamazsa
+    // yayınlanmaz (arkadaşlar ilk gördüğünü sabitler).
+    let mine = fetch_my_username(&user_id).await.ok().flatten().or_else(|| claimed.then(|| uname.to_string()));
+    state::with_mut(|s| s.my_username = mine.unwrap_or_default());
+    if profile["name"] != nick {
+        if let Err(e) = supabase::from("profiles").eq("id", &user_id).update(json!({ "name": nick })).await {
+            crate::warn!("nickname not saved, the next profile save will: {e}");
+        }
+        profile["name"] = json!(nick);
+    }
+    set_uname_status("", "");
+    login_with_profile_data(&profile, &user_id, slot);
+}
+
+fn login_with_profile_data(profile: &Value, user_id: &str, slot: Option<u32>) {
+    // Profil yalnızca oturumu gerçekten açan yuvaya yazılır.
+    let slot = slot.unwrap_or_else(active_slot);
+    storage::set(ACTIVE_SLOT_KEY, &slot.to_string());
+    remember_slot_used(slot);
     state::with_mut(|s| {
         s.account_kind = "cloud".into();
+        s.account_slot = Some(slot);
         s.supabase_user_id = Some(user_id.to_string());
         s.my_name = profile["name"].as_str().unwrap_or("").to_string();
         s.friend_id = profile["friend_id"].as_str().unwrap_or("").to_string();
-        s.my_avatar = Some(safe_avatar_url(profile["avatar"].as_str().unwrap_or(""))).filter(|a| !a.is_empty());
+        // Sunucudaki avatar yalnızca eski kova adresi olabilir; güncel olan aşağıda.
+        s.my_avatar = Some(safe_avatar_ref(profile["avatar"].as_str().unwrap_or(""))).filter(|a| !a.is_empty());
         s.my_avatar_hash = None;
         s.friends = friends_from(&profile["friends"]);
         s.friend_requests = requests_from(&profile["requests"]);
     });
+    set_sync_base(profile["friends"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default());
+    crate::dm::switch_dm_account();
     if !profile["profile_ext"].is_null() {
         crate::shell::profile::import_ext(&profile["profile_ext"]);
+    }
+    let own = crate::shell::profile::mine().avatar_ref;
+    if crate::profile_media::is_ref(&own) {
+        state::with_mut(|s| s.my_avatar = Some(own));
     }
     store_active_profile();
     show_profile_header();
     show_action_step();
-    sync_active_device_account();
+    render_my_username();
+    // Yanlış yuvaya yazılmış eski kimlik burada düzelir.
+    let (n, a, i) = state::with(|s| (s.my_name.clone(), s.my_avatar.clone(), s.friend_id.clone()));
+    upsert_device_account(slot, json!({ "name": n, "avatar": a, "id": i, "lastUsed": dom::now_ms() }));
     let uid = profile["id"].as_str().unwrap_or(user_id).to_string();
     dom::spawn(async move { register_device_account(&uid).await });
     crate::friends::render_friends();
     crate::presence::setup_global_mqtt();
+    // Bu cihazda bu hesapla ilk girişse mesaj yedeğini geri yükler.
+    dom::set_timeout(0, crate::msg_backup::start);
 }
 
 /// First-run name step (offline / legacy mode).
@@ -806,9 +1237,13 @@ pub fn create_legacy_from_name(name: &str) {
     let n = if name.trim().is_empty() { "Anonim".to_string() } else { name.trim().to_string() };
     state::with_mut(|s| {
         s.account_kind = "legacy".into();
+        s.my_username.clear();
+        s.account_slot = None;
         s.my_name = n.clone();
         s.friend_id = format!("KNK-{}", crate::util::uuid().to_uppercase());
     });
+    crate::dm::switch_dm_account();
+    render_my_username();
     dom::set_text_id("display-name", &n);
     dom::set_text_id("my-friend-id", &state::friend_id());
     save_profile();
@@ -827,7 +1262,9 @@ pub fn new_account_clicked() {
             toast::show(&t("auth.accountLimit"), Kind::Warn);
             return;
         }
-        let next = list.iter().filter_map(slot_of).filter(|s| !is_imported_slot(*s)).max().map(|m| m + 1).unwrap_or(0);
+        let local: Vec<u32> = list.iter().filter_map(slot_of).filter(|s| !is_imported_slot(*s)).collect();
+        let next = rules::next_fresh_slot(slot_high(), &local);
+        remember_slot_used(next);
         dom::spawn(device_login(Some(next), false));
         return;
     }
@@ -888,6 +1325,8 @@ pub async fn logout() {
     storage::remove("teamsync_profile");
     state::with_mut(|s| {
         s.account_kind.clear();
+        s.account_slot = None;
+        s.my_username.clear();
         s.my_name.clear();
         s.friend_id.clear();
         s.my_avatar = None;
@@ -895,6 +1334,9 @@ pub async fn logout() {
         s.friends.clear();
         s.friend_requests.clear();
     });
+    SYNC_BASE.with(|b| *b.borrow_mut() = None);
+    crate::dm::switch_dm_account();
+    render_my_username();
     dom::hide_id("step-action");
     if let Some(c) = dom::qs(".login-card") {
         dom::remove_class(&c, "expanded");
@@ -907,6 +1349,25 @@ pub fn bind() {
     dom::on_click("btn-auth-accounts", |_| dom::spawn(render_device_accounts()));
     dom::on_click("btn-next-name", |_| create_legacy_from_name(&dom::value("name")));
     dom::on_click("btn-new-account", |_| new_account_clicked());
+    dom::on_id("uname-input", "input", |_| check_username_soon());
+    dom::on_click("uname-submit", |_| dom::spawn(submit_username()));
+    for id in ["uname-input", "uname-nick"] {
+        dom::on_id(id, "keydown", |e| {
+            if dom::key_of(&e) == "Enter" {
+                dom::prevent(&e);
+                dom::spawn(submit_username());
+            }
+        });
+    }
+    // Yanlışlıkla açılan yeni hesap / yanlış kod: hesap listesine dönülebilsin.
+    dom::on_click("uname-back", |_| {
+        UNAME.with(|u| *u.borrow_mut() = None);
+        set_uname_status("", "");
+        dom::spawn(async {
+            supabase::sign_out().await;
+            render_device_accounts().await;
+        });
+    });
     dom::on_click("btn-code-login", |_| {
         let Some(b) = dom::by_id("code-login-box") else { return };
         let open = !dom::has_class(&b, "hidden");

@@ -1,19 +1,23 @@
-//! Multi-broker MQTT client over WebSocket (replaces mqtt.js, the old
-//! `createMultiBrokerClient` and the E2EE interception).
+//! Multi-broker MQTT client over WebSocket (replaces mqtt.js and the old
+//! `createMultiBrokerClient`).
 //!
 //! The client connects to ALL signalling brokers at once; every publish goes
 //! to every connected broker and the copies arriving from several brokers are
 //! de-duplicated. As long as two peers share one live broker they meet. A
 //! dropped broker is retried with exponential back-off (2 s → 30 s), reset
-//! when the network comes back. JSON payloads are wrapped with the
-//! CryptoJS-compatible `E2EE:` envelope keyed by the third topic segment —
-//! byte-compatible with the Electron client.
+//! when the network comes back.
+//!
+//! Yükler DÜZ JSON'dur. Eski istemcideki `E2EE:` (CryptoJS) sarmalı hiç
+//! çalışmıyordu: vendor/mqtt.min.js `connect`'i yalnızca okunabilir dışa
+//! aktarır, araya girme ataması sessizce yok sayılır. Yayındaki tüm sürümler
+//! düz JSON konuşur; burada sarmak onlarla bağlantıyı tamamen koparırdı.
+//! Kişisel olaylar `space/dm_e2ee.rs` zarfıyla ("TS2E:") şifrelenir.
 
 use crate::dom;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
-use teamsync_core::{cryptojs, mqtt as codec};
+use teamsync_core::mqtt as codec;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use web_sys::{BinaryType, MessageEvent, WebSocket};
@@ -73,16 +77,11 @@ pub struct Client {
     on_connect: RefCell<Vec<EvHandler>>,
     on_close: RefCell<Vec<EvHandler>>,
     on_message: RefCell<Vec<MsgHandler>>,
-    pending_suback: RefCell<HashMap<u16, Box<dyn FnOnce(bool)>>>,
+    pending_suback: RefCell<HashMap<(usize, u16), Box<dyn FnOnce(bool)>>>,
+    /// `online` dinleyicisi; `end()` ile kaldırılır (yoksa her odaya girişte
+    /// biten istemciler bellekte kalırdı).
+    online: RefCell<Option<Closure<dyn FnMut(web_sys::Event)>>>,
     me: RefCell<Weak<Client>>,
-}
-
-fn random_salt() -> [u8; 8] {
-    let mut s = [0u8; 8];
-    if let Some(c) = web_sys::window().and_then(|w| w.crypto().ok()) {
-        let _ = c.get_random_values_with_u8_array(&mut s);
-    }
-    s
 }
 
 impl Client {
@@ -118,12 +117,13 @@ impl Client {
             on_close: RefCell::new(Vec::new()),
             on_message: RefCell::new(Vec::new()),
             pending_suback: RefCell::new(HashMap::new()),
+            online: RefCell::new(None),
             me: RefCell::new(Weak::new()),
         });
         *c.me.borrow_mut() = Rc::downgrade(&c);
         // Network back: skip the long back-off.
         let weak = Rc::downgrade(&c);
-        dom::on_el(&dom::window(), "online", move |_| {
+        let online = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
             if let Some(c) = weak.upgrade() {
                 for b in &c.brokers {
                     if !c.ended.get() && !b.connected.get() && b.retry_timer.active() {
@@ -134,10 +134,48 @@ impl Client {
                 }
             }
         });
+        let _ = dom::window().add_event_listener_with_callback("online", online.as_ref().unchecked_ref());
+        *c.online.borrow_mut() = Some(online);
         for b in &c.brokers {
             c.open(b);
         }
         c
+    }
+
+    /// Ayarlar > Bağlantılar: hangi sunucuya şu an bağlı olunduğu.
+    pub fn brokers(&self) -> Vec<(&'static str, bool)> {
+        self.brokers.iter().map(|b| (b.url, !self.ended.get() && b.connected.get())).collect()
+    }
+
+    /// Uykudan uyanış: soket çoğu zaman yarı açık kalır ve keepalive fark edene
+    /// kadar "bağlı" görünür. Bekleyen deneme iptal edilir, gecikme sıfırlanır
+    /// ve bağlı görünen soket de düşürülüp hemen yeniden bağlanılır.
+    pub fn nudge(&self) {
+        if self.ended.get() {
+            return;
+        }
+        for b in &self.brokers {
+            b.retry_timer.clear();
+            b.retry_delay.set(RECONNECT_MIN_MS);
+            if b.ws.borrow().is_some() {
+                self.drop_socket(b);
+                self.on_broker_closed(b);
+                b.retry_timer.clear();
+                b.retry_delay.set(RECONNECT_MIN_MS);
+            }
+            self.open(b);
+        }
+    }
+
+    /// Soketin olaylarını söküp kapatır (geç gelen kapanış yeni soketi etkilemesin).
+    fn drop_socket(&self, b: &Rc<Broker>) {
+        if let Some(ws) = b.ws.borrow_mut().take() {
+            ws.set_onopen(None);
+            ws.set_onmessage(None);
+            ws.set_onclose(None);
+            ws.set_onerror(None);
+            let _ = ws.close();
+        }
     }
 
     pub fn on_connect(&self, f: impl Fn() + 'static) {
@@ -319,6 +357,9 @@ impl Client {
                     }
                     Client::send_raw(&b, &codec::pingreq());
                 });
+                // Eski bağlantının yanıtlanmamış abonelikleri artık gelmez.
+                let bi = self.index_of(b);
+                self.pending_suback.borrow_mut().retain(|(i, _), _| *i != bi);
                 let subs = self.subs.borrow().clone();
                 if !subs.is_empty() {
                     let list: Vec<(&str, u8)> = subs.iter().map(|(t, q)| (t.as_str(), *q)).collect();
@@ -351,17 +392,6 @@ impl Client {
                 if self.ended.get() {
                     return;
                 }
-                // E2EE envelope (old client compatibility): decrypt first,
-                // de-duplicate on the plaintext.
-                let payload = if payload.starts_with(cryptojs::E2EE_PREFIX.as_bytes()) {
-                    let text = String::from_utf8_lossy(&payload);
-                    match cryptojs::unwrap_incoming(&topic, &text) {
-                        Some(plain) => plain.into_bytes(),
-                        None => return,
-                    }
-                } else {
-                    payload
-                };
                 if self.is_duplicate(&topic, &payload) {
                     return;
                 }
@@ -372,7 +402,7 @@ impl Client {
                 }
             }
             codec::Packet::SubAck { packet_id, granted } => {
-                let cb = self.pending_suback.borrow_mut().remove(&packet_id);
+                let cb = self.pending_suback.borrow_mut().remove(&(self.index_of(b), packet_id));
                 if let Some(cb) = cb {
                     cb(granted.iter().all(|g| *g != 0x80));
                 }
@@ -398,12 +428,16 @@ impl Client {
         false
     }
 
+    fn index_of(&self, b: &Rc<Broker>) -> usize {
+        self.brokers.iter().position(|x| Rc::ptr_eq(x, b)).unwrap_or(0)
+    }
+
     fn encode_publish(b: &Broker, topic: &str, payload: &[u8], opts: PubOpts) -> Vec<u8> {
         let id = if opts.qos > 0 { Client::next_id(b) } else { 0 };
         codec::publish(topic, payload, opts.qos, opts.retain, id)
     }
 
-    /// Publishes text. JSON objects are E2EE-wrapped like the old client.
+    /// Publishes text as it is (see the module header: no envelope).
     pub fn publish(&self, topic: &str, message: &str, opts: PubOpts) {
         if self.ended.get() {
             return;
@@ -411,22 +445,19 @@ impl Client {
         let live: Vec<&Rc<Broker>> = self.brokers.iter().filter(|b| b.connected.get()).collect();
         if live.is_empty() {
             // Nobody up: queue (mqtt.js' offline queue), sent on reconnect.
-            let wrapped = cryptojs::wrap_outgoing(topic, message, random_salt());
             let b = &self.brokers[0];
             let mut q = b.offline.borrow_mut();
             if q.len() < 200 {
-                q.push_back(Client::encode_publish(b, topic, wrapped.as_bytes(), opts));
+                q.push_back(Client::encode_publish(b, topic, message.as_bytes(), opts));
             }
             return;
         }
         for b in live {
-            // Each broker gets its own envelope (as each mqtt.js client did).
-            let wrapped = cryptojs::wrap_outgoing(topic, message, random_salt());
-            Client::send_raw(b, &Client::encode_publish(b, topic, wrapped.as_bytes(), opts));
+            Client::send_raw(b, &Client::encode_publish(b, topic, message.as_bytes(), opts));
         }
     }
 
-    /// Publishes raw bytes (file chunks); never wrapped.
+    /// Publishes raw bytes (file chunks).
     pub fn publish_bytes(&self, topic: &str, payload: &[u8], opts: PubOpts) {
         if self.ended.get() {
             return;
@@ -452,7 +483,7 @@ impl Client {
             let id = Client::next_id(b);
             if shared.borrow().is_some() {
                 let s = shared.clone();
-                self.pending_suback.borrow_mut().insert(id, Box::new(move |ok| {
+                self.pending_suback.borrow_mut().insert((self.index_of(b), id), Box::new(move |ok| {
                     if let Some(f) = s.borrow_mut().take() {
                         f(ok);
                     }
@@ -478,19 +509,16 @@ impl Client {
             Client::send_raw(b, &codec::disconnect());
         }
         b.connected.set(false);
-        if let Some(ws) = b.ws.borrow_mut().take() {
-            ws.set_onopen(None);
-            ws.set_onmessage(None);
-            ws.set_onclose(None);
-            ws.set_onerror(None);
-            let _ = ws.close();
-        }
+        self.drop_socket(b);
         b.closures.borrow_mut().clear();
     }
 
     pub fn end(&self) {
         if self.ended.replace(true) {
             return;
+        }
+        if let Some(cb) = self.online.borrow_mut().take() {
+            let _ = dom::window().remove_event_listener_with_callback("online", cb.as_ref().unchecked_ref());
         }
         for b in &self.brokers {
             self.end_broker(b);

@@ -90,7 +90,7 @@ async fn check_inner(app: &AppHandle) -> Result<(), String> {
     }
     let assets = rel["assets"].as_array().cloned().unwrap_or_default();
     let asset = pick_installer(&assets).ok_or("release has no installer")?;
-    let name = asset["name"].as_str().unwrap_or("TeamSync-Setup.exe").to_string();
+    let name = asset["name"].as_str().unwrap_or("Kankord-Setup.exe").to_string();
     let url = asset["browser_download_url"].as_str().ok_or("installer url missing")?.to_string();
     let total = asset["size"].as_u64().unwrap_or(0);
     let version = latest.to_string();
@@ -154,32 +154,20 @@ pub fn has_download() -> bool {
     INSTALLER.lock().as_ref().is_some_and(|p| p.exists())
 }
 
-/// Runs the downloaded installer silently; with `restart` the app is
-/// started again afterwards. Returns false when there is nothing to install.
+/// Runs the downloaded installer silently; with `restart` it starts the app
+/// again afterwards (`--force-run`, see NSIS_HOOK_POSTINSTALL in
+/// windows/hooks.nsh). Returns false when there is nothing to install.
 pub fn run_installer(restart: bool) -> bool {
     let Some(installer) = INSTALLER.lock().clone() else { return false };
     if !installer.exists() {
         return false;
     }
-    let exe = std::env::current_exe().unwrap_or_default();
-    let mut script = format!("start \"\" /wait \"{}\" /S", installer.display());
+    let mut cmd = std::process::Command::new(&installer);
+    cmd.arg("/S");
     if restart {
-        script.push_str(&format!(" & start \"\" \"{}\"", exe.display()));
+        cmd.arg("--force-run");
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        return std::process::Command::new("cmd")
-            .args(["/C", &script])
-            .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
-            .spawn()
-            .is_ok();
-    }
-    #[allow(unreachable_code)]
-    {
-        let _ = script;
-        false
-    }
+    // Çalışma klasörü kurulum klasörü olursa kurulum onu değiştiremez.
+    cmd.current_dir(std::env::temp_dir());
+    cmd.spawn().is_ok()
 }

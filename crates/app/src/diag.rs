@@ -36,6 +36,7 @@ pub fn init(hw_accel: bool, browser_args: &str) {
     let path = dir.join(format!("diag-{stamp}.log"));
     *LOG.lock() = Some(path.clone());
     eprintln!("[DIAG] log: {}", path.display());
+    append("Kankord TEŞHİS GÜNLÜĞÜ");
     section("APP");
     append(&format!("  version: {}", env!("CARGO_PKG_VERSION")));
     append(&format!("  exe: {}", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()));

@@ -4,7 +4,9 @@
 //! Two-instance tests talk through the public MQTT brokers, so they need the
 //! internet, like the old suite did.
 
+mod calls;
 mod cdp;
+mod voice_state;
 
 use anyhow::{bail, ensure, Result};
 use cdp::Peer;
@@ -26,9 +28,14 @@ impl Ctx {
 type Test = fn(&Ctx) -> Result<()>;
 
 const TESTS: &[(&str, &str, Test)] = &[
-    ("shell", "login, views, settings panels, theme preset, English UI, calendar event", shell),
+    ("shell", "login, views, settings panels, theme preset, English UI, meeting menu", shell),
     ("servers", "PC-hosted server: create, send, menu actions open their dialogs", servers),
     ("voice", "two peers in one room: ICE connects, audio RTP both ways, chat delivered", voice),
+    ("mic-states", "mute, deafen, founder mute, push-to-talk, rejoin: button, track and real sound agree", voice_state::mic_states),
+    ("direct-call", "friend call from the DM header: ring, accept, real audio both ways, hang-up ends both, one log entry each", calls::direct_call),
+    ("call-decline-cancel", "declined call, caller gives up while ringing; each is logged and the next call still rings", calls::decline_cancel),
+    ("call-crossed", "both friends call each other at the same moment: one room, audio both ways, no card left", calls::crossed),
+    ("screen-control", "control request and offer: deny, accept, take back; refused while a single window is shared", calls::screen_control),
     ("friends-dm", "friend request → accept on the other side → DM delivered", friends_dm),
     ("server-join", "second peer joins a PC-hosted server by invite; messages both ways", server_join),
     ("screen-share", "screen share reaches the other peer as live video RTP; stopping ends it", screen_share),
@@ -44,6 +51,13 @@ const TESTS: &[(&str, &str, Test)] = &[
     ("i18n-scan", "English UI: no visible Turkish text in views, settings, dialogs and activity cards", i18n_scan),
 ];
 
+/// Geçici profiller. İki takım yan yana çalışacaksa her birine ayrı
+/// `TEAMSYNC_E2E_SET` adı verilir (başlangıçtaki temizlik ötekine dokunmaz).
+pub(crate) fn profiles_dir(root: &Path) -> PathBuf {
+    let set: String = std::env::var("TEAMSYNC_E2E_SET").unwrap_or_default().chars().filter(char::is_ascii_alphanumeric).collect();
+    root.join("target").join(if set.is_empty() { "e2e".into() } else { format!("e2e-{set}") })
+}
+
 pub fn run(root: &Path, exe: &Path, args: &[String]) -> Result<()> {
     let wanted: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     if args.iter().any(|a| a == "--list") {
@@ -56,7 +70,7 @@ pub fn run(root: &Path, exe: &Path, args: &[String]) -> Result<()> {
         ensure!(TESTS.iter().any(|(n, _, _)| n == w), "unknown e2e test `{w}` (see --list)");
     }
     // Leftover profiles from an interrupted run.
-    let _ = std::fs::remove_dir_all(root.join("target").join("e2e"));
+    let _ = std::fs::remove_dir_all(profiles_dir(root));
     let ctx = Ctx { exe: exe.to_path_buf(), root: root.to_path_buf() };
     let mut failed = Vec::new();
     for (name, _, f) in TESTS {
@@ -100,7 +114,7 @@ fn shell(ctx: &Ctx) -> Result<()> {
     let fid = a.login()?;
     ensure!(fid.starts_with("KNK-"), "friend id {fid}");
 
-    for (rail, view) in [("rail-calendar", "calendar"), ("rail-calls", "calls"), ("rail-brand", "friends")] {
+    for (rail, view) in [("rail-calls", "calls"), ("rail-brand", "friends")] {
         a.click(&format!("#{rail}"))?;
         a.wait(&format!("document.body.dataset.view === {}", js(view)), 5, view)?;
     }
@@ -140,18 +154,11 @@ fn shell(ctx: &Ctx) -> Result<()> {
     a.click("#settings-v2-close")?;
     sleep(300);
 
-    // Calendar: create from a day, then reopen it for editing.
-    a.click("#rail-calendar")?;
-    a.wait("!!document.querySelector('[data-cal-new-day]')", 5, "calendar grid")?;
-    a.click("[data-cal-new-day]")?;
-    a.wait("!!document.querySelector('.cal-dialog')", 3, "event editor")?;
-    a.set_value(".cal-dialog [name=title]", "E2E event")?;
-    a.eval("document.querySelector('.cal-dialog').requestSubmit(), true")?;
-    a.wait("!document.querySelector('.cal-dialog') && document.querySelectorAll('[data-cal-edit]').length === 1", 5, "event saved")?;
-    a.click("[data-cal-edit]")?;
-    let title = a.wait("document.querySelector('.cal-dialog [name=title]')?.value", 3, "edit dialog")?;
-    ensure!(title == "E2E event", "edit dialog title {title}");
-    a.click(".cal-dialog [data-act=cancel]")?;
+    // Toplantı: takvim ve planlama yok, doğrudan görüşme açılır ya da katılınır.
+    ensure!(a.eval("!document.getElementById('rail-calendar')")? == true, "takvim düğmesi hâlâ duruyor");
+    a.click("#rail-meet")?;
+    a.wait("!!document.querySelector('.ts-popover')", 3, "meeting menu")?;
+    a.click("#rail-meet")?;
 
     report_noise(&a);
     a.assert_clean()
@@ -425,6 +432,8 @@ fn screen_share(ctx: &Ctx) -> Result<()> {
 
     a.click("#share")?;
     a.wait("!document.getElementById('share').classList.contains('off')", 10, "A stopped sharing")?;
+    let live = a.eval("[(window.__e2eScreens || []).length, (window.__e2eScreens || []).some(s => s.getTracks().some(t => t.readyState === 'live'))]")?;
+    ensure!(live[0].as_u64() > Some(0) && live[1] == false, "paylaşım durdu ama ekran yakalaması açık: {live}");
 
     report_noise(&a);
     report_noise(&b);
@@ -570,10 +579,10 @@ fn groups(ctx: &Ctx) -> Result<()> {
     let (_fa, fb) = make_friends(&mut a, &mut b)?;
 
     a.click("#side-new-dm")?;
-    a.wait(&format!("!!document.querySelector('.grp-create-pop input[type=checkbox][data-fid=\"{fb}\"]')"), 5, "group dialog lists B")?;
-    a.click(&format!(".grp-create-pop input[type=checkbox][data-fid=\"{fb}\"]"))?;
-    a.set_value(".grp-create-pop .grp-create-name-input", "E2E Group")?;
-    a.click(".grp-create-pop .grp-create-go")?;
+    a.wait(&format!("!!document.querySelector('.grp-pick-pop input[type=checkbox][data-fid=\"{fb}\"]')"), 5, "group dialog lists B")?;
+    a.click(&format!(".grp-pick-pop input[type=checkbox][data-fid=\"{fb}\"]"))?;
+    a.set_value(".grp-pick-pop .grp-pick-name-input", "E2E Group")?;
+    a.click(".grp-pick-pop .grp-pick-go")?;
     a.wait("document.body.dataset.view === 'group'", 20, "group view on A")?;
     let gid = a.wait("document.querySelector('#dm-list [data-gid].active, #dm-list [data-gid]')?.dataset.gid || ''", 10, "group row on A")?;
     let gid = gid.as_str().unwrap_or("").to_string();
@@ -589,8 +598,8 @@ fn groups(ctx: &Ctx) -> Result<()> {
     send_group_message(&mut b, "hi group")?;
     a.wait(&group_message_shown("hi group"), 30, "B's message on A")?;
 
-    // Group call: A calls from the header, B joins from the same header.
-    a.click("#grp-call [data-grp-call=\"start\"]")?;
+    // Group call: a quiet meeting from A's header, B joins from the same header.
+    a.click("#grp-call [data-grp-call=\"meet\"]")?;
     let room = a.wait("!document.getElementById('app').classList.contains('hidden') && document.getElementById('display-server-id')?.textContent?.trim()", 20, "A in the call room")?;
     b.wait("!!document.querySelector('#grp-call [data-grp-call=\"join\"]')", 30, "join button on B")?;
     b.click("#grp-call [data-grp-call=\"join\"]")?;
@@ -939,7 +948,7 @@ fn i18n_scan(ctx: &Ctx) -> Result<()> {
     a.login()?;
     a.wait("document.documentElement.lang === 'en'", 5, "English UI")?;
     let mut all = std::collections::BTreeMap::new();
-    for (rail, view) in [("rail-brand", "friends"), ("rail-calendar", "calendar"), ("rail-calls", "calls")] {
+    for (rail, view) in [("rail-brand", "friends"), ("rail-calls", "calls")] {
         a.click(&format!("#{rail}"))?;
         collect(&mut a, view, &mut all)?;
     }
@@ -949,10 +958,9 @@ fn i18n_scan(ctx: &Ctx) -> Result<()> {
         collect(&mut a, &format!("settings/{p}"), &mut all)?;
     }
     a.click("#settings-v2-close")?;
-    a.click("#rail-calendar")?;
-    a.click("[data-cal-new-day]")?;
-    collect(&mut a, "calendar editor", &mut all)?;
-    a.eval("document.querySelector('.cal-dialog [data-act=cancel]')?.click(), true")?;
+    a.click("#rail-meet")?;
+    collect(&mut a, "meeting menu", &mut all)?;
+    a.click("#rail-meet")?;
     create_server(&mut a, "Scan Server")?;
     collect(&mut a, "server view", &mut all)?;
     a.click("#ss-header")?;

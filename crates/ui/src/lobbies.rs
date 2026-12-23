@@ -4,13 +4,17 @@
 
 use crate::{activities, dom, rtc, state, util};
 use serde_json::{json, Value};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use teamsync_core::lobby;
 
 const ACTIVITIES: &[&str] = &["wt", "uno", "sb", "poll", "lvs", "wheel", "vampire", "namecity"];
 const MAX_PLAYERS: usize = 10;
 
 thread_local! {
     static SPEC_WAS_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// Kapanan lobilerin kimlikleri: başkasının eski listesi geri getirmesin.
+    static CLOSED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     static SPEC_LOOP: dom::Interval = const { dom::Interval::new() };
 }
 
@@ -30,6 +34,30 @@ fn activity_name(act: &str) -> String {
 
 fn members(l: &Value, k: &str) -> Vec<Value> {
     l[k].as_array().cloned().unwrap_or_default()
+}
+
+fn without(l: &Value, k: &str, id: &str) -> Value {
+    Value::Array(members(l, k).into_iter().filter(|p| p["id"].as_str() != Some(id)).collect())
+}
+
+/// İçinde olduğumuz lobi (varsa).
+pub fn active_lobby() -> Option<Value> {
+    state::with(|s| {
+        let id = s.active_lobby_id.as_deref()?;
+        s.lobbies.iter().find(|l| l["id"].as_str() == Some(id)).cloned()
+    })
+}
+
+fn max_players(l: &Value) -> usize {
+    l["maxPlayers"].as_u64().map(|m| m as usize).filter(|m| (1..=MAX_PLAYERS).contains(m)).unwrap_or(MAX_PLAYERS)
+}
+
+/// Sayaçlar ve açık olan lobi listesi.
+fn refresh_views() {
+    update_activity_counts();
+    if let Some(a) = state::with(|s| s.selected_lobby_activity.clone()) {
+        render_lobbies_list(&a);
+    }
 }
 
 pub fn update_activity_counts() {
@@ -56,17 +84,36 @@ pub fn sync_lobbies_list() {
 /// Host side: the lobby is now "playing" (match-start messages; not the
 /// shared browser, which stays joinable at any time).
 pub fn mark_playing() {
+    set_field("status", json!("playing"));
+}
+
+/// Oyun bitti: lobi yeniden katılıma açılır ("Katıl" bir daha gelmiyordu).
+pub fn mark_waiting() {
+    set_field("status", json!("waiting"));
+}
+
+/// UNO kurucusu: listedeki sınır masadaki gerçek koltuk sayısıdır.
+pub fn set_seats(n: usize) {
+    if active_lobby().is_some_and(|l| l["activity"] == "uno") {
+        set_field("maxPlayers", json!(n.clamp(1, MAX_PLAYERS)));
+    }
+}
+
+/// Kurucuysak etkin lobinin bir alanını değiştirip listeyi yayınlar.
+fn set_field(key: &str, value: Value) {
     let changed = state::with_mut(|s| {
-        let id = s.active_lobby_id.clone()?;
-        let lob = s.lobbies.iter_mut().find(|l| l["id"] == json!(id))?;
-        if lob["status"] == "waiting" {
-            lob["status"] = json!("playing");
-            Some(())
-        } else {
-            None
+        if !s.is_lobby_host {
+            return false;
         }
+        let Some(id) = s.active_lobby_id.clone() else { return false };
+        let Some(lob) = s.lobbies.iter_mut().find(|l| l["id"].as_str() == Some(id.as_str())) else { return false };
+        if lob[key] == value {
+            return false;
+        }
+        lob[key] = value;
+        true
     });
-    if changed.is_some() {
+    if changed {
         dom::set_timeout(100, sync_lobbies_list);
     }
 }
@@ -92,14 +139,15 @@ pub fn render_lobbies_list(activity: &str) {
     for lob in list {
         let row = dom::create_with("div", "lobby-row", "");
         dom::set_attr(&row, "style", "display:flex; justify-content:space-between; align-items:center; padding:10px 12px; border-radius:8px;");
+        let max = max_players(&lob);
         let pc = members(&lob, "players").len();
         let sc = members(&lob, "spectators").len();
         let name = sfw_text(lob["name"].as_str().unwrap_or(""));
         let host = sfw_text(lob["hostName"].as_str().unwrap_or(""));
         let spec = if sc > 0 { format!("({sc} İzleyici)") } else { String::new() };
-        let info = format!("Kurucu: {} • Oyuncular: {pc}/{MAX_PLAYERS} {spec}", dom::esc(&host));
+        let info = format!("Kurucu: {} • Oyuncular: {pc}/{max} {spec}", dom::esc(&host));
         let playing = lob["status"] == "playing";
-        let join = if !playing && pc < MAX_PLAYERS {
+        let join = if !playing && pc < max {
             r#"<button class="btn-pri btn-sm join-btn" style="padding:4px 10px; font-size:12px;">Katıl</button>"#
         } else {
             ""
@@ -122,8 +170,8 @@ pub fn render_lobbies_list(activity: &str) {
       </div>
     "#,
             dom::esc(&name),
-            if playing { "#f59e0b" } else { "var(--ok)" },
-            if playing { "🎮 Devam Ediyor" } else { "⌛ Bekliyor" }
+            if playing { "var(--warn)" } else { "var(--ok)" },
+            if playing { "Devam Ediyor" } else { "Bekliyor" }
         ));
         let id = lob["id"].as_str().unwrap_or("").to_string();
         if let Some(b) = dom::qs_in(&row, ".join-btn") {
@@ -144,6 +192,13 @@ fn close_activity_modal() {
 }
 
 pub fn join_lobby(lobby_id: &str, spectate: bool) {
+    let (known, other) = state::with(|s| (s.lobbies.iter().any(|l| l["id"].as_str() == Some(lobby_id)), s.active_lobby_id.as_deref().is_some_and(|a| a != lobby_id)));
+    if !known {
+        return;
+    }
+    if other {
+        leave_active_lobby();
+    }
     let Some(lob) = state::with_mut(|s| {
         s.active_lobby_id = Some(lobby_id.to_string());
         s.spectating = spectate;
@@ -175,38 +230,79 @@ pub fn leave_active_lobby() {
     if was_host {
         let promote = state::with_mut(|s| {
             let idx = s.lobbies.iter().position(|l| l["id"] == json!(lobby_id))?;
+            let next = lobby::next_host(&s.lobbies[idx], &my_id);
+            let Some((id, name)) = next else {
+                s.lobbies.remove(idx);
+                return None;
+            };
             let lob = &mut s.lobbies[idx];
-            let next = members(lob, "players").into_iter().find(|p| p["id"].as_str() != Some(my_id.as_str()));
-            match next {
-                Some(n) => {
-                    lob["hostId"] = n["id"].clone();
-                    lob["hostName"] = n["name"].clone();
-                    let rest: Vec<Value> = members(lob, "players").into_iter().filter(|p| p["id"].as_str() != Some(my_id.as_str())).collect();
-                    lob["players"] = Value::Array(rest);
-                    n["id"].as_str().map(str::to_string)
-                }
-                None => {
-                    s.lobbies.remove(idx);
-                    None
+            lob["hostId"] = json!(id);
+            lob["hostName"] = json!(name);
+            lob["players"] = without(lob, "players", &my_id);
+            Some(id)
+        });
+        match promote {
+            Some(next) => rtc::broadcast_to(&next, json!({ "type": "lobby-promote-host", "lobbyId": lobby_id })),
+            None => {
+                CLOSED.with(|c| c.borrow_mut().insert(lobby_id.clone()));
+            }
+        }
+    } else if let Some(l) = &lob {
+        state::with_mut(|s| {
+            if let Some(own) = s.lobbies.iter_mut().find(|x| x["id"] == json!(lobby_id)) {
+                for k in ["players", "spectators"] {
+                    own[k] = without(own, k, &my_id);
                 }
             }
         });
-        if let Some(next) = promote {
-            rtc::broadcast_to(&next, json!({ "type": "lobby-promote-host", "lobbyId": lobby_id }));
-        }
-    } else if let Some(l) = lob {
         if let Some(h) = l["hostId"].as_str() {
             rtc::broadcast_to(h, json!({ "type": "lobby-leave-req", "lobbyId": lobby_id, "peerId": my_id }));
         }
     }
+    activities::reset_lobby_activities();
+    refresh_views();
     sync_lobbies_list();
+}
+
+/// Kapanmış lobide kalınırsa oda geneli etkinlik mesajları hep düşer.
+pub fn exit_dead_lobby(lob: &Value, silent: bool) {
+    let Some(id) = lob["id"].as_str().map(str::to_string) else { return };
+    let was_active = state::with_mut(|s| {
+        if s.active_lobby_id.as_deref() != Some(id.as_str()) {
+            return false;
+        }
+        s.lobbies.retain(|l| l["id"].as_str() != Some(id.as_str()));
+        s.active_lobby_id = None;
+        s.is_lobby_host = false;
+        s.spectating = false;
+        true
+    });
+    if !was_active {
+        return;
+    }
+    CLOSED.with(|c| c.borrow_mut().insert(id));
+    activities::on_dead_lobby(lob["activity"].as_str().unwrap_or(""));
+    activities::reset_lobby_activities();
+    refresh_views();
+    if !silent {
+        crate::toast::warn(&crate::i18n::t("lobby.closed"));
+    }
+}
+
+/// Kuruculuk bize geçince etkinliği de yönetebilelim. Tekrar çağrılması zararsız.
+fn on_lobby_host_takeover() {
+    let (host, me) = state::with(|s| (s.is_lobby_host, s.my_id.clone()));
+    if let Some(l) = active_lobby().filter(|l| host && l["hostId"].as_str() == Some(me.as_str())) {
+        activities::take_host(l["activity"].as_str().unwrap_or(""));
+    }
 }
 
 /// Removes a departed peer from every lobby; promotes the next host.
 pub fn on_peer_left(peer_id: &str) {
-    let changed = state::with_mut(|s| {
-        let my_id = s.my_id.clone();
+    let (changed, dead) = state::with_mut(|s| {
+        let (my_id, active) = (s.my_id.clone(), s.active_lobby_id.clone());
         let mut changed = false;
+        let mut dead = None;
         let mut promote_me = false;
         s.lobbies.retain_mut(|lob| {
             let had = |k: &str| members(lob, k).iter().any(|p| p["id"].as_str() == Some(peer_id));
@@ -215,17 +311,24 @@ pub fn on_peer_left(peer_id: &str) {
             }
             changed = true;
             for k in ["players", "spectators"] {
-                let rest: Vec<Value> = members(lob, k).into_iter().filter(|p| p["id"].as_str() != Some(peer_id)).collect();
-                lob[k] = Value::Array(rest);
+                lob[k] = without(lob, k, peer_id);
             }
             if lob["hostId"].as_str() == Some(peer_id) {
-                match members(lob, "players").into_iter().next() {
-                    Some(n) => {
-                        promote_me |= n["id"].as_str() == Some(my_id.as_str());
-                        lob["hostId"] = n["id"].clone();
-                        lob["hostName"] = n["name"].clone();
+                let is_active = active.is_some() && lob["id"].as_str() == active.as_deref();
+                match lobby::next_host(lob, peer_id) {
+                    // İçinde olmadığımız bir lobinin kurucusu olamayız.
+                    Some((id, _)) if id == my_id && !is_active => return false,
+                    Some((id, name)) => {
+                        promote_me |= id == my_id;
+                        lob["hostId"] = json!(id);
+                        lob["hostName"] = json!(name);
                     }
-                    None => return false,
+                    None => {
+                        if is_active {
+                            dead = Some(lob.clone());
+                        }
+                        return false;
+                    }
                 }
             }
             true
@@ -233,14 +336,23 @@ pub fn on_peer_left(peer_id: &str) {
         if promote_me {
             s.is_lobby_host = true;
         }
-        changed
+        (changed, dead)
     });
+    // Yalnız izleyicisi kalan lobi silindiyse ölü kimlikte takılı kalma.
+    if let Some(l) = &dead {
+        exit_dead_lobby(l, false);
+    } else {
+        // Liste yayınlandıktan sonra: diğerleri yeni kurucuyu önce tanısın.
+        dom::set_timeout(0, on_lobby_host_takeover);
+    }
     if changed {
-        update_activity_counts();
-        if let Some(a) = state::with(|s| s.selected_lobby_activity.clone()) {
-            render_lobbies_list(&a);
-        }
+        refresh_views();
         sync_lobbies_list();
+        if state::with(|s| s.is_lobby_host) {
+            if let Some(l) = active_lobby() {
+                activities::on_lobby_roster(l["activity"].as_str().unwrap_or(""));
+            }
+        }
     }
 }
 
@@ -250,7 +362,7 @@ fn clean_member(p: &Value) -> Option<Value> {
 }
 
 /// Lobby protocol messages; handled without needing a peer connection.
-pub fn handle_message(_peer_id: &str, ty: &str, msg: &Value) -> bool {
+pub fn handle_message(peer_id: &str, ty: &str, msg: &Value) -> bool {
     match ty {
         "lobby-list-sync" => {
             // Validate peer data: a non-array `players` used to throw inside
@@ -286,21 +398,20 @@ pub fn handle_message(_peer_id: &str, ty: &str, msg: &Value) -> bool {
                     l
                 })
                 .collect();
-            // Keep lobbies I host; replace everything else.
-            state::with_mut(|s| {
-                let me = s.my_id.clone();
-                let mut mine: Vec<Value> = s.lobbies.iter().filter(|l| l["hostId"].as_str() == Some(me.as_str())).cloned().collect();
-                mine.extend(incoming.into_iter().filter(|l| l["hostId"].as_str() != Some(me.as_str())));
-                s.lobbies = mine;
-            });
-            update_activity_counts();
-            if let Some(a) = state::with(|s| s.selected_lobby_activity.clone()) {
-                render_lobbies_list(&a);
+            let before = active_lobby();
+            let merged = CLOSED.with(|c| state::with(|s| lobby::merge(&s.lobbies, &incoming, peer_id, &s.my_id, s.active_lobby_id.as_deref(), &c.borrow())));
+            CLOSED.with(|c| c.borrow_mut().extend(merged.dropped));
+            state::with_mut(|s| s.lobbies = merged.list);
+            let active = active_lobby();
+            let (i_host, me) = state::with(|s| (s.is_lobby_host, s.my_id.clone()));
+            if let (Some(b), None, false) = (&before, &active, i_host) {
+                exit_dead_lobby(b, false);
             }
-            let active = state::with(|s| {
-                let id = s.active_lobby_id.clone()?;
-                s.lobbies.iter().find(|l| l["id"] == json!(id)).cloned()
-            });
+            if !i_host && active.as_ref().is_some_and(|l| l["hostId"].as_str() == Some(me.as_str())) {
+                state::with_mut(|s| s.is_lobby_host = true);
+                dom::set_timeout(0, on_lobby_host_takeover);
+            }
+            refresh_views();
             if let Some(l) = active {
                 activities::on_lobby_host(l["activity"].as_str().unwrap_or(""), l["hostId"].as_str().unwrap_or(""));
             }
@@ -308,7 +419,9 @@ pub fn handle_message(_peer_id: &str, ty: &str, msg: &Value) -> bool {
         }
         "lobby-join-req" => {
             let lobby = msg["lobbyId"].as_str().unwrap_or("");
-            let pid = msg["peerId"].as_str().unwrap_or("").to_string();
+            // Kişi yalnızca kendi adına katılabilir / ayrılabilir.
+            let Some(member) = clean_member(&json!({ "id": msg["peerId"], "name": msg["name"] })).filter(|m| m["id"].as_str() == Some(peer_id)) else { return true };
+            let pid = peer_id.to_string();
             let joined = state::with_mut(|s| {
                 if !s.is_lobby_host || s.active_lobby_id.as_deref() != Some(lobby) {
                     return None;
@@ -317,7 +430,7 @@ pub fn handle_message(_peer_id: &str, ty: &str, msg: &Value) -> bool {
                 let k = if msg["spectate"].as_bool().unwrap_or(false) { "spectators" } else { "players" };
                 let mut list = members(lob, k);
                 if !list.iter().any(|p| p["id"].as_str() == Some(pid.as_str())) {
-                    list.push(json!({ "id": pid, "name": msg["name"] }));
+                    list.push(member);
                     lob[k] = Value::Array(list);
                 }
                 lob["activity"].as_str().map(str::to_string)
@@ -333,14 +446,16 @@ pub fn handle_message(_peer_id: &str, ty: &str, msg: &Value) -> bool {
         "lobby-leave-req" => {
             let lobby = msg["lobbyId"].as_str().unwrap_or("");
             let pid = msg["peerId"].as_str().unwrap_or("");
+            if pid != peer_id {
+                return true;
+            }
             let changed = state::with_mut(|s| {
                 if !s.is_lobby_host || s.active_lobby_id.as_deref() != Some(lobby) {
                     return None;
                 }
                 let lob = s.lobbies.iter_mut().find(|l| l["id"] == json!(lobby))?;
                 for k in ["players", "spectators"] {
-                    let rest: Vec<Value> = members(lob, k).into_iter().filter(|p| p["id"].as_str() != Some(pid)).collect();
-                    lob[k] = Value::Array(rest);
+                    lob[k] = without(lob, k, pid);
                 }
                 Some(lob["activity"].as_str().unwrap_or("").to_string())
             });
@@ -353,15 +468,28 @@ pub fn handle_message(_peer_id: &str, ty: &str, msg: &Value) -> bool {
         "lobby-promote-host" => {
             let lobby = msg["lobbyId"].as_str();
             let act = state::with_mut(|s| {
-                if s.active_lobby_id.as_deref() != lobby {
-                    return None;
-                }
+                let id = s.active_lobby_id.clone().filter(|a| Some(a.as_str()) == lobby)?;
                 s.is_lobby_host = true;
-                let id = s.active_lobby_id.clone()?;
-                s.lobbies.iter().find(|l| l["id"] == json!(id)).and_then(|l| l["activity"].as_str().map(str::to_string))
+                let (me, name) = (s.my_id.clone(), s.my_name.clone());
+                let lob = s.lobbies.iter_mut().find(|l| l["id"] == json!(id))?;
+                // Yerel kayıt güncellenmezse sonraki eşitlemede lobi "başkasının" diye silinir.
+                let old = lob["hostId"].as_str().unwrap_or("").to_string();
+                if old != me {
+                    lob["players"] = without(lob, "players", &old);
+                }
+                lob["hostId"] = json!(me);
+                lob["hostName"] = json!(name);
+                lob["activity"].as_str().map(str::to_string)
             });
-            if let Some(a) = act {
-                activities::on_lobby_host(&a, &state::my_id());
+            match act {
+                Some(a) => {
+                    activities::on_lobby_host(&a, &state::my_id());
+                    on_lobby_host_takeover();
+                    refresh_views();
+                    sync_lobbies_list();
+                }
+                // Aynı anda biz de ayrıldık: sahipsiz kalan lobi listelerden düşsün.
+                None => sync_lobbies_list(),
             }
             true
         }
@@ -442,6 +570,9 @@ fn open_lobby_panel(act: &str) {
 
 fn create_lobby() {
     let Some(act) = state::with(|s| s.selected_lobby_activity.clone()) else { return };
+    if state::with(|s| s.active_lobby_id.is_some()) {
+        leave_active_lobby();
+    }
     let (my_id, my_name, sfw) = state::with(|s| (s.my_id.clone(), s.my_name.clone(), s.sfw_mode));
     let name = if act == "namecity" {
         activities::name_city_text("lobbyName", &[("name", &my_name)])

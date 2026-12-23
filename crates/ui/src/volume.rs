@@ -78,8 +78,22 @@ pub fn init() {
     dom::on_el(&w, "blur", |_| SHIFT_HELD.with(|s| s.set(false)));
 }
 
+/// Oda eşleri her açılışta yeni bir oturum kimliğiyle gelir; lakap ve kişi sesi
+/// kalıcı kimlikle (hello'daki friendId) saklanır. Eski kayıtlar da okunur.
+fn person_key(id: &str) -> String {
+    state::peer(id).and_then(|p| p.try_borrow().ok().and_then(|p| p.friend_id.clone())).unwrap_or_else(|| id.to_string())
+}
+
 pub fn nickname(id: &str) -> Option<String> {
-    state::with(|s| s.nicknames.get(id).map(|n| n.trim().to_string())).filter(|n| !n.is_empty())
+    let key = person_key(id);
+    state::with(|s| [key.as_str(), id].iter().find_map(|k| s.nicknames.get(*k).map(|n| n.trim().to_string()).filter(|n| !n.is_empty())))
+}
+
+/// Kalıcı kimlik odaya girişten sonra öğrenilir; kayıtlı lakap ve ses o an uygulanır.
+pub fn apply_stored_person_prefs(id: &str) {
+    apply_peer_volume(id, None);
+    sync_peer_volume_controls(id, None);
+    refresh_user_row_name(id);
 }
 
 /// The name to show: the local nickname if set, else the real name.
@@ -89,16 +103,20 @@ pub fn display_name(id: &str, real: &str) -> String {
 
 pub fn set_nickname(id: &str, nick: &str) {
     let clean: String = nick.trim().chars().take(32).collect();
+    let key = person_key(id);
     let map = state::with_mut(|s| {
-        if clean.is_empty() {
-            s.nicknames.remove(id);
-        } else {
-            s.nicknames.insert(id.to_string(), clean.clone());
+        s.nicknames.remove(id);
+        s.nicknames.remove(&key);
+        if !clean.is_empty() {
+            s.nicknames.insert(key.clone(), clean.clone());
         }
         s.nicknames.clone()
     });
     storage::set_json(NICKNAMES_KEY, &map);
     refresh_user_row_name(id);
+    if key != id {
+        crate::friends::render_friends(); // DM listesi de lakabı gösterir
+    }
 }
 
 pub fn refresh_user_row_name(id: &str) {
@@ -129,12 +147,13 @@ pub fn gain_to_percent(gain: f64) -> f64 {
 }
 
 pub fn user_volume(id: &str, c: Channel) -> f64 {
+    let key = person_key(id);
     state::with(|s| {
         let map = match c {
             Channel::Mic => &s.user_volumes,
             Channel::Screen => &s.screen_audio_volumes,
         };
-        map.get(id).copied().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 2.0)).unwrap_or(1.0)
+        map.get(&key).or_else(|| map.get(id)).copied().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 2.0)).unwrap_or(1.0)
     })
 }
 
@@ -148,15 +167,16 @@ pub fn set_user_volume_percent(id: &str, pct: f64, c: Channel) {
 
 pub fn set_user_volume(id: &str, vol: f64, c: Channel) {
     let v = vol.clamp(0.0, 2.0);
+    let key = person_key(id);
     let map = state::with_mut(|s| {
         let map = match c {
             Channel::Mic => &mut s.user_volumes,
             Channel::Screen => &mut s.screen_audio_volumes,
         };
-        if v == 1.0 {
-            map.remove(id);
-        } else {
-            map.insert(id.to_string(), v);
+        map.remove(id);
+        map.remove(&key);
+        if v != 1.0 {
+            map.insert(key, v);
         }
         map.clone()
     });
@@ -183,7 +203,7 @@ pub fn sync_peer_volume_controls(id: &str, channel: Option<Channel>) {
                 el.set_title(&if pct == 0.0 { "Sessiz".to_string() } else { format!("{label}: %{pct}") });
             }
             "icon" => {
-                dom::set_text(&el, if pct == 0.0 { "🔇" } else if pct > 100.0 { "🔊" } else { "🔉" });
+                el.set_inner_html(&crate::shell::ui::icon(if pct == 0.0 { "volumeMute" } else { "volume" }, 16));
                 el.set_title(if pct == 0.0 { "Sesi aç" } else { "Sessize al" });
             }
             "wrap" => {
@@ -255,7 +275,7 @@ fn ensure_boost_chain(peer: &mut Peer, c: Channel) {
         pump.set_src_object(Some(&raw));
         pump.set_muted(true);
         pump.set_volume(0.0);
-        let _ = pump.play();
+        dom::play(&pump);
         let chain = peer.chain_mut(c);
         chain.lim = Some(lim);
         chain.pump = Some(pump);
@@ -263,7 +283,7 @@ fn ensure_boost_chain(peer: &mut Peer, c: Channel) {
         chain.gain = Some(gain);
         el.set_src_object(Some(&dest.stream()));
         chain.dest = Some(dest);
-        let _ = el.play();
+        dom::play(&el);
         Ok(())
     })();
     match built {

@@ -19,6 +19,8 @@ use tungstenite::{Message, WebSocket};
 const INSTRUMENT: &str = r#"(() => {
   const O = window.RTCPeerConnection;
   if (!O || O.__e2e) return;
+  // Kayıtlı tercih yokken sistem dili seçilir; testler İngilizce arayüze bakar.
+  try { if (!localStorage.getItem('teamsync_language')) localStorage.setItem('teamsync_language', 'en'); } catch {}
   const pcs = [];
   Object.defineProperty(window, '__e2ePcs', { value: pcs });
   function P(...a) { const pc = new O(...a); pcs.push(pc); return pc; }
@@ -26,6 +28,18 @@ const INSTRUMENT: &str = r#"(() => {
   P.generateCertificate = O.generateCertificate;
   P.__e2e = true;
   window.RTCPeerConnection = P;
+  // Açılan mikrofonlar: odadan çıkınca bırakıldı mı?
+  const md = navigator.mediaDevices;
+  if (md) {
+    const streams = [];
+    Object.defineProperty(window, '__e2eStreams', { value: streams });
+    const gum = md.getUserMedia.bind(md);
+    md.getUserMedia = async c => { const s = await gum(c); streams.push(s); return s; };
+    const screens = [];
+    Object.defineProperty(window, '__e2eScreens', { value: screens });
+    const gdm = md.getDisplayMedia.bind(md);
+    md.getDisplayMedia = async c => { const s = await gdm(c); screens.push(s); return s; };
+  }
   // AudioWorklet processors in the mic chain (RNNoise is "teamsync-rnnoise").
   const W = window.AudioWorkletNode;
   if (W) {
@@ -135,7 +149,7 @@ pub struct Peer {
 impl Peer {
     pub fn launch(exe: &Path, root: &Path, name: &str, port: u16) -> Result<Peer> {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-        let profile = root.join("target").join("e2e").join(format!("{port}-{stamp}"));
+        let profile = super::profiles_dir(root).join(format!("{port}-{stamp}"));
         std::fs::create_dir_all(&profile)?;
         let child = Command::new(exe)
             .env("TEAMSYNC_USER_DATA_DIR", &profile)
@@ -207,7 +221,8 @@ impl Peer {
 
     /// Signs in as a new local account and waits for a settled friend id.
     pub fn login(&mut self) -> Result<String> {
-        self.wait("!!document.getElementById('btn-new-account')", 20, "login screen")?;
+        // Hesap listesi okunmadan basılırsa liste gelince ad adımı yeniden açılır.
+        self.wait("['step-name', 'step-accounts'].some(i => { const e = document.getElementById(i); return !!e && !e.classList.contains('hidden'); })", 20, "login screen")?;
         self.click("#btn-new-account")?;
         std::thread::sleep(Duration::from_millis(400));
         let name = self.name.clone();
