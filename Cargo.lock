@@ -4146,7 +4146,7 @@ dependencies = [
 
 [[package]]
 name = "teamsync"
-version = "2.0.0-beta.1"
+version = "2.0.0"
 dependencies = [
  "adblock",
  "aes-gcm",
@@ -4181,7 +4181,7 @@ dependencies = [
 
 [[package]]
 name = "teamsync-core"
-version = "2.0.0-beta.1"
+version = "2.0.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -4200,14 +4200,14 @@ dependencies = [
 
 [[package]]
 name = "teamsync-rnnoise"
-version = "2.0.0-beta.1"
+version = "2.0.0"
 dependencies = [
  "nnnoiseless",
 ]
 
 [[package]]
 name = "teamsync-ui"
-version = "2.0.0-beta.1"
+version = "2.0.0"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -5581,7 +5581,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "2.0.0-beta.1"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "serde_json",
