@@ -5,7 +5,9 @@ Rust sürümüne (2.0.0) taşımak. Bundan sonra yeni kod yalnızca burada yazı
 
 Son güncelleme: 23 Aralık 2026
 
-> Not: Kod şu an geliştirme bilgisayarında; istenince bu dala gönderilecek.
+> Kodun tamamı bu dalda. Kurulum dosyası GitHub'da **deneme sürümü** olarak duruyor:
+> `v2.0.0-beta.1` (Kankord). Eski uygulamadaki "Güncel" düğmesi deneme sürümünü
+> görmez; herkes 1.0.20'de kalır.
 
 ## Yapıldı ve çalışan uygulamada denendi
 
@@ -32,6 +34,7 @@ Son güncelleme: 23 Aralık 2026
       `cargo clippy -p teamsync-ui --target wasm32-unknown-unknown -- -A clippy::all -D clippy::disallowed_methods`
 - [x] Uygulama ikinci kez açılınca boş bir hesapla başlıyordu.
 - [x] Eski sürümü kaldıran kurulum adımı 1.0.20'yi bulamıyordu.
+- [x] Oyun listesi kurulum paketine girmiyordu; artık exe'nin içinde.
 - [x] Aynı anda aramada fazladan "cevapsız" kaydı kalıyordu.
 
 ## Yapıldı, henüz çalışırken denenmedi
@@ -48,8 +51,10 @@ Son güncelleme: 23 Aralık 2026
 
 ## Sırada
 
-- [ ] Kurulum dosyasını üretip gerçek bir bilgisayarda 1.0.20 üzerine kurmak; ardından
-      uygulama içinden güncelleme denemesi.
+- [x] Kurulum dosyası üretildi, içinden çıkan uygulama açılıyor.
+- [ ] Kurulum dosyasını gerçek bir bilgisayarda 1.0.20 üzerine kurmak: hesap, eski
+      mesajlar ve sesli konuşma yerinde mi?
+- [ ] Ardından uygulama içinden güncelleme denemesi.
 - [ ] 1.0.20 ile UNO, lobiler ve birlikte izleme denemesi.
 - [ ] Yeni testler: arama sesleri, mesaj yedeği, grup çoklu cihaz, oda dosyası, tema,
       etkinlikte kurucu değişimi.
@@ -59,4 +64,6 @@ Son güncelleme: 23 Aralık 2026
 ## Yayınlamadan önce
 
 - [ ] Yukarıdaki kurulum denemesi bitmeli: hesaplar kaybolmamalı.
-- [ ] `main` dalına gönderim yayın başlatır; yalnızca istenince yapılır.
+- [ ] Herkese güncelleme: `Cargo.toml` sürümünü `2.0.0` yapıp `main` dalına göndermek.
+      Bu, herkesin uygulamasını kendiliğinden günceller; yalnızca istenince yapılır.
+- [ ] Tanıtım sitesindeki ad ve simge.
